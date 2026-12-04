@@ -14,6 +14,8 @@ The `odaiba` branch runs the installation on a single machine with an RTX 4090, 
 * `prompts.txt` holds one prompt per line. Each is shown for `prompt_cycle_time` seconds. If `audio/00.wav`, `audio/01.wav` and so on exist, each is played when its prompt comes up.
 * `kill -USR1 <pid>` saves the current camera frame and its result to `stills/`.
 * `python benchmark.py` times the model alone. Stop the mirror first.
+* `prompts-odaiba-santa.txt` (Christmas) and `prompts-odaiba-sheep.txt` (New Year 2027, the Year of the Sheep) are the prompts for the two periods. Copy one to `prompts.txt` to use it.
+* `python prompt_sheet.py` renders prompt files on photos of the site and prints the results to a PDF for review. Its docstring has an example.
 
 The model takes 54 ms a frame on the 4090, so it tops out at 18 frames a second. The piece is locked to 15 instead (`camera_fps`), which is smoother: the camera runs at 15, the model stylizes every frame, and the display keeps each frame on screen for the same number of refreshes. The log prints all the rates every 10 seconds, and how many refreshes each frame was on screen for:
 
