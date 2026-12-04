@@ -15,13 +15,22 @@ The `odaiba` branch runs the installation on a single machine with an RTX 4090, 
 * `kill -USR1 <pid>` saves the current camera frame and its result to `stills/`.
 * `python benchmark.py` times the model alone. Stop the mirror first.
 
-The model takes 54 ms a frame on the 4090 (18 frames a second), and the GPU is busy the whole time, so that is the frame rate of the piece. The camera runs at 30. The log prints all the rates every 10 seconds:
+The model takes 54 ms a frame on the 4090, so it tops out at 18 frames a second. The piece is locked to 15 instead (`camera_fps`), which is smoother: the camera runs at 15, the model stylizes every frame, and the display keeps each frame on screen for the same number of refreshes. The log prints all the rates every 10 seconds, and how many refreshes each frame was on screen for:
 
 ```
-capture 30.0 fps (live), model 18.2 fps at 54.9 ms, max 55.2 (running), display 30.0 fps (processed)
+capture 15.0 fps (live), model 15.0 fps at 54.7 ms, max 54.9 (running), display 15.0 fps (processed) on a 30 Hz screen, refreshes per frame {2: 150}
 ```
 
-It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, at 96 ms a frame.
+It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, at 96 ms a frame, which is too slow for 15.
+
+### Starting and stopping
+
+On the installation machine the mirror runs as `transformirror.service` (`install-local.sh`), and two keyboard shortcuts control it (`install-shortcuts.sh`). They work whatever is on screen:
+
+* Ctrl+R runs `reload.sh`: it starts the mirror, or restarts it if it is running. It is back about 25 seconds later.
+* Ctrl+Q runs `shutdown.sh`: it stops the mirror and switches the computer off.
+
+Esc quits the mirror, and the service starts it again straight away. To stop it and leave the computer on, run `systemctl stop transformirror`. `journalctl -fu transformirror` follows the log.
 
 ## Setup
 
