@@ -2,7 +2,7 @@
     "camera_device": "/dev/video0",
     "capture_width": 3840,
     "capture_height": 2160,
-    "camera_fps": 30,
+    "camera_fps": 15,
     "mirror": true,
     "size": 1024,
     "prompt_cycle_time": 30,

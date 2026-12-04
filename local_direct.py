@@ -6,9 +6,11 @@ at that size with the current prompt (see stylizer.py) and drawn in the center o
 the screen, pixel for pixel, on a black background. Nothing is stretched. Set
 "display" to "fit" to scale the square up to the height of the screen instead.
 
-The model takes longer than the camera, so it always works on the newest frame and
-the rest are dropped. Until the model is ready (about 30 s after start) the camera
-is shown as it is.
+The whole piece runs at camera_fps (15). The model can do 18 frames a second on an
+RTX 4090, so at 15 it stylizes every camera frame, and the display keeps every frame
+on screen for the same number of refreshes. That is smoother than running flat out
+and dropping whichever frames the model was too late for. Until the model is ready
+(about 15 s after start) the camera is shown as it is.
 
 Prompts come from prompts.txt, one per line, shown in order for prompt_cycle_time
 seconds each. If audio/NN.wav exists it is played when prompt NN (counting from 00)
@@ -25,6 +27,7 @@ and can switch on saving a camera frame to frames/ every few seconds.
 """
 
 import argparse
+import collections
 import ctypes
 import io
 import json
@@ -50,7 +53,9 @@ DEFAULT_SETTINGS = {
     "camera_device": "/dev/video0",
     "capture_width": 3840,
     "capture_height": 2160,
-    "camera_fps": 30,
+    # The frame rate of the camera, and so of the model and the display. It has to
+    # be one the camera offers at this size, and one the model can keep up with.
+    "camera_fps": 15,
     # Set with v4l2-ctl each time the camera is opened. A Brio lowers its frame
     # rate in dim light unless exposure_dynamic_framerate is off.
     "camera_controls": {"exposure_dynamic_framerate": 0},
@@ -508,6 +513,13 @@ class Display:
         self.show_status = bool(cfg["show_status"])
         self.showing = None  # "raw" or "processed"
         self.shown_id = None  # (showing, id) of the frame in the texture
+        self.shown_t = 0.0  # when that frame was first drawn
+        self.shown_draws = 0  # how many refreshes it has been on screen for
+        self.frame_period = 1.0 / float(cfg["camera_fps"])
+        self.draw_times = collections.deque(maxlen=120)
+        self.refresh_period = 0.0  # measured, because the window may not be on a 60 Hz screen
+        self.refreshes = collections.Counter()  # {refreshes on screen: frames} since take_stats()
+        self.stats_t = time.perf_counter()
         self.draw_count = 0
         self.draw_fps = 0.0
         self.last_draw_t = time.perf_counter()
@@ -534,20 +546,39 @@ class Display:
             "", font_size=14, x=20, y=20, anchor_y="bottom", color=(200, 200, 200, 255), multiline=True, width=1800
         )
 
-    def update_texture(self):
+    def update_texture(self, now):
         if self.inference.ready and not self.show_raw:
             frame, frame_id = self.inference.latest()
             showing = "processed"
         else:
             frame, frame_id = self.capture.latest()
             showing = "raw"
-        if frame is None:
+        if frame is None or (showing, frame_id) == self.shown_id:
             return
-        if (showing, frame_id) != self.shown_id:
-            image = pyglet.image.ImageData(self.size, self.size, "RGB", frame.tobytes(), pitch=-self.size * 3)
-            self.texture.blit_into(image, 0, 0, 0)
-            self.shown_id = (showing, frame_id)
+        # A new frame waits until the one on screen has had its whole frame period,
+        # give or take half a refresh. Otherwise a frame that arrives just before a
+        # refresh is shown for one refresh and the next one for three, and motion
+        # stutters. After one late frame the wait puts arrivals a whole refresh
+        # ahead of when they are needed, so it does not keep happening.
+        if self.shown_id is not None:
+            if now - self.shown_t < self.frame_period - 0.5 * self.refresh_period:
+                return
+            self.refreshes[self.shown_draws] += 1
+        image = pyglet.image.ImageData(self.size, self.size, "RGB", frame.tobytes(), pitch=-self.size * 3)
+        self.texture.blit_into(image, 0, 0, 0)
+        self.shown_id = (showing, frame_id)
+        self.shown_t = now
+        self.shown_draws = 0
         self.showing = showing
+
+    def take_stats(self):
+        """Returns frames shown per second and {refreshes on screen: frames} since the last call."""
+        now = time.perf_counter()
+        counts = dict(sorted(self.refreshes.items()))
+        fps = sum(counts.values()) / (now - self.stats_t)
+        self.refreshes.clear()
+        self.stats_t = now
+        return fps, counts
 
     def image_rect(self, cfg):
         """Where the square goes: (x, y, side). Centered, and never stretched."""
@@ -560,7 +591,10 @@ class Display:
         red, green, blue = (float(c) / 255.0 for c in cfg["background"])
         glClearColor(red, green, blue, 1.0)
         self.window.clear()
-        self.update_texture()
+        now = time.perf_counter()
+        self.draw_times.append(now)
+        self.update_texture(now)
+        self.shown_draws += 1
         x, y, side = self.image_rect(cfg)
         if self.showing is not None:
             self.texture.blit(x, y, width=side, height=side)
@@ -571,7 +605,7 @@ class Display:
             self.label.text = (
                 f"capture: {self.capture.status} {self.capture.fps:.1f} fps   "
                 f"model: {self.inference.status} {self.inference.ms:.0f} ms, {self.inference.fps:.1f} fps   "
-                f"showing: {self.showing or 'none'}   display {self.draw_fps:.0f} fps\n"
+                f"showing: {self.showing or 'none'}   screen {self.draw_fps:.0f} Hz\n"
                 f"prompt {index + 1}/{count}: {prompt}"
             )
             self.label.draw()
@@ -582,6 +616,8 @@ class Display:
             self.draw_fps = self.draw_count / (now - self.last_draw_t)
             self.draw_count = 0
             self.last_draw_t = now
+            if len(self.draw_times) > 10:
+                self.refresh_period = float(np.median(np.diff(self.draw_times)))
 
     def on_key_press(self, symbol, _modifiers):
         if symbol == pyglet.window.key.ESCAPE:
@@ -613,10 +649,12 @@ def main():
     display = Display(capture, inference, settings)
 
     def log_status(_dt):
+        shown_fps, refreshes = display.take_stats()
         print(
             f"capture {capture.fps:.1f} fps ({capture.status}), model {inference.fps:.1f} fps "
             f"at {inference.ms:.1f} ms, max {inference.max_ms:.1f} ({inference.status}), "
-            f"display {display.draw_fps:.1f} fps ({display.showing})",
+            f"display {shown_fps:.1f} fps ({display.showing}) on a {display.draw_fps:.0f} Hz screen, "
+            f"refreshes per frame {refreshes}",
             flush=True,
         )
 
@@ -626,7 +664,8 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: pyglet.app.exit())
     signal.signal(signal.SIGUSR1, lambda *_: setattr(inference, "stills_requested", True))
     try:
-        pyglet.app.run(1 / 60)
+        # Faster than any screen, so that vsync sets the pace and no refresh is missed.
+        pyglet.app.run(1 / 120)
     finally:
         stop.set()
         capture.close()
