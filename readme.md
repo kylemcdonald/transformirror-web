@@ -1,5 +1,30 @@
 # transformirror-web
 
+## Odaiba: the square mirror on one machine
+
+The `odaiba` branch runs the installation on a single machine with an RTX 4090, a Logitech Brio 4K and one screen:
+
+```
+./run-local.sh
+```
+
+`local_direct.py` captures the Brio at 3840x2160, takes the centered 2160x2160 square, scales it to 1024x1024, runs SDXL Turbo image-to-image at 1024x1024 and draws the result in the center of the screen, pixel for pixel, on black. Nothing is stretched. Its docstring lists the keys and what else it does.
+
+* `settings.json` holds the settings. `local_direct.py` lists all of them with their defaults. `"display": "fit"` scales the square to the height of the screen instead, and `"show_status": true` (or the S key) shows the frame rates on screen.
+* `prompts.txt` holds one prompt per line. Each is shown for `prompt_cycle_time` seconds. If `audio/00.wav`, `audio/01.wav` and so on exist, each is played when its prompt comes up.
+* `kill -USR1 <pid>` saves the current camera frame and its result to `stills/`.
+* `python benchmark.py` times the model alone. Stop the mirror first.
+
+The model takes 54 ms a frame on the 4090 (18 frames a second), and the GPU is busy the whole time, so that is the frame rate of the piece. The camera runs at 30. The log prints all the rates every 10 seconds:
+
+```
+capture 30.0 fps (live), model 18.2 fps at 54.9 ms, max 55.2 (running), display 30.0 fps (processed)
+```
+
+It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, at 96 ms a frame.
+
+## Setup
+
 Set up NVIDIA drivers:
 
 ```

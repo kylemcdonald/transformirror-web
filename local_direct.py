@@ -78,6 +78,7 @@ FRAMES_DIR = ROOT / "frames"
 SAMPLE_IMAGE = FRAMES_DIR / "sample.jpg"
 PROMPT_FRONTEND = ROOT / "prompt_app_frontend.html"
 SAVE_FRAME_INTERVAL = 5.0  # seconds between saved camera frames, when switched on
+STATS_INTERVAL = 2.0  # seconds that the model's frame rate is averaged over
 LOG_INTERVAL = 10.0
 
 
@@ -318,6 +319,7 @@ class Inference(threading.Thread):
         self.ready = False
         self.status = "loading model"
         self.ms = 0.0
+        self.max_ms = 0.0
         self.fps = 0.0
         self.stills_requested = False
         self.save_frames = False
@@ -397,6 +399,14 @@ class Inference(threading.Thread):
         times = []
         last_t = time.perf_counter()
         while not self.stop.is_set():
+            now = time.perf_counter()
+            if now - last_t >= STATS_INTERVAL:
+                self.fps = len(times) / (now - last_t)
+                if times:
+                    self.ms = float(np.mean(times))
+                    self.max_ms = max(times)
+                times = []
+                last_t = now
             self.run_jobs(stylizer)
             prompts = self.settings.all_prompts()
             if prompts is not prepared:
@@ -432,17 +442,6 @@ class Inference(threading.Thread):
             if self.save_frames:
                 self.maybe_save_frame(frame)
 
-            now = time.perf_counter()
-            if now - last_t >= LOG_INTERVAL:
-                self.ms = float(np.mean(times))
-                self.fps = len(times) / (now - last_t)
-                print(
-                    f"output {self.fps:.1f} fps, model {self.ms:.1f} ms (max {max(times):.1f}), "
-                    f"capture {self.capture.fps:.1f} fps",
-                    flush=True,
-                )
-                times = []
-                last_t = now
 
 
 def create_prompt_app(inference):
@@ -612,7 +611,17 @@ def main():
     server = start_prompt_server(inference, cfg["prompt_server_port"]) if cfg["prompt_server_port"] else None
 
     display = Display(capture, inference, settings)
+
+    def log_status(_dt):
+        print(
+            f"capture {capture.fps:.1f} fps ({capture.status}), model {inference.fps:.1f} fps "
+            f"at {inference.ms:.1f} ms, max {inference.max_ms:.1f} ({inference.status}), "
+            f"display {display.draw_fps:.1f} fps ({display.showing})",
+            flush=True,
+        )
+
     pyglet.clock.schedule_interval(lambda _dt: settings.reload(), 1.0)
+    pyglet.clock.schedule_interval(log_status, LOG_INTERVAL)
     signal.signal(signal.SIGTERM, lambda *_: pyglet.app.exit())
     signal.signal(signal.SIGINT, lambda *_: pyglet.app.exit())
     signal.signal(signal.SIGUSR1, lambda *_: setattr(inference, "stills_requested", True))
