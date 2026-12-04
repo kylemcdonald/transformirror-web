@@ -1,4 +1,11 @@
 {
-    "camera_fps": 20,
-    "prompt_cycle_time": 30
+    "camera_device": "/dev/video0",
+    "capture_width": 3840,
+    "capture_height": 2160,
+    "camera_fps": 30,
+    "mirror": true,
+    "size": 1024,
+    "prompt_cycle_time": 30,
+    "display": "native",
+    "show_status": false
 }

@@ -9,7 +9,9 @@ audio
 *.zip
 *.png
 *.wav
-stable-fast/**
+stable-fast/
+stills/
+frames/
 logs/
 .transformirror-*.pid
 .collect_socket

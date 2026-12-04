@@ -1,67 +1,454 @@
+"""Transformirror on one machine: webcam -> SDXL Turbo img2img -> fullscreen.
+
+The camera (a Logitech Brio 4K) is captured with ffmpeg, which takes the centered
+square of the picture and scales it to size x size (1024). Each frame is stylized
+at that size with the current prompt (see stylizer.py) and drawn in the center of
+the screen, pixel for pixel, on a black background. Nothing is stretched. Set
+"display" to "fit" to scale the square up to the height of the screen instead.
+
+The model takes longer than the camera, so it always works on the newest frame and
+the rest are dropped. Until the model is ready (about 30 s after start) the camera
+is shown as it is.
+
+Prompts come from prompts.txt, one per line, shown in order for prompt_cycle_time
+seconds each. If audio/NN.wav exists it is played when prompt NN (counting from 00)
+comes up. Settings come from settings.json. Both files are reloaded when they
+change, but the camera, size, model, screen, overlay, audio and prompt server
+settings are only read at startup.
+
+Keys: Esc quits, R toggles raw/processed, S toggles the status text.
+
+Sending SIGUSR1 saves the current input and output to stills/ as JPEGs.
+
+The prompt server (http://<this machine>:5000) tries a prompt on frames/sample.jpg
+and can switch on saving a camera frame to frames/ every few seconds.
+"""
+
+import argparse
+import ctypes
 import io
-from pyglet.gl import *
+import json
+import os
+import queue
+import signal
+import subprocess
 import threading
 import time
+from concurrent.futures import Future
+from pathlib import Path
+
+import cv2
 import numpy as np
-import os
-import json
-import signal
-import sys
-import subprocess
 import pyglet
-import pygame  # Add pygame import
-from diffusion_processor import DiffusionProcessor
-from PIL import Image
-from flask import Flask, jsonify, request, send_file
-from werkzeug.serving import make_server
+from pyglet.gl import GL_LINEAR, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, glBindTexture, glClearColor, glTexParameteri
 
-CAPTURE_WIDTH = 1920
-CAPTURE_HEIGHT = 1080
-CROP_SIZE = 1080
-INPUT_SIZE = 768
-DISPLAY_SIZE = 768
-OVERLAY_SIZE = 768
-RECONNECT_DELAY = 1.0  # seconds between reconnection attempts
-PROMPT_FRONTEND_PATH = os.path.join(os.path.dirname(__file__), "prompt_app_frontend.html")
-PROMPT_SAMPLE_IMAGE = os.path.join(os.path.dirname(__file__), "frames", "sample.jpg")
-PROMPT_SERVER_HOST = "0.0.0.0"
-PROMPT_SERVER_PORT = 5000
+ROOT = Path(__file__).resolve().parent
 
-config = pyglet.gl.Config(
-    double_buffer=True,
-    sample_buffers=1,
-    samples=4,
-    alpha_size=8,
-    depth_size=24
-)
+DEFAULT_SETTINGS = {
+    # A /dev/video* device. For testing without a camera this can be a video file,
+    # or "lavfi:" and an ffmpeg source such as lavfi:testsrc2=size=3840x2160:rate=30.
+    "camera_device": "/dev/video0",
+    "capture_width": 3840,
+    "capture_height": 2160,
+    "camera_fps": 30,
+    # Set with v4l2-ctl each time the camera is opened. A Brio lowers its frame
+    # rate in dim light unless exposure_dynamic_framerate is off.
+    "camera_controls": {"exposure_dynamic_framerate": 0},
+    "mirror": True,
+    "size": 1024,
+    "prompts_file": "prompts.txt",
+    "prompt_cycle_time": 30,
+    # Used only if the prompts file is missing or empty.
+    "prompt": "A beautiful portrait",
+    "strength": 0.7,
+    "steps": 2,
+    "seed": 0,
+    "compile_model": True,
+    "display": "native",  # "native": one image pixel per screen pixel. "fit": scaled to the screen.
+    "screen": None,  # index of the screen to use. None is the last one.
+    "background": [0, 0, 0],
+    "overlay": None,  # a PNG drawn over the image, such as overlay.png
+    "audio": True,
+    "show_status": False,
+    "prompt_server_port": 5000,  # None to disable
+}
+
+STILLS_DIR = ROOT / "stills"
+FRAMES_DIR = ROOT / "frames"
+SAMPLE_IMAGE = FRAMES_DIR / "sample.jpg"
+PROMPT_FRONTEND = ROOT / "prompt_app_frontend.html"
+SAVE_FRAME_INTERVAL = 5.0  # seconds between saved camera frames, when switched on
+LOG_INTERVAL = 10.0
 
 
-class PromptServer(threading.Thread):
-    def __init__(self, flask_app, host=PROMPT_SERVER_HOST, port=PROMPT_SERVER_PORT):
+class Settings:
+    """settings.json and the prompts file, reloaded when they change."""
+
+    def __init__(self, path, overrides=None):
+        self.path = Path(path)
+        self.overrides = overrides or {}
+        self.mtime = None
+        self.values = {**DEFAULT_SETTINGS, **self.overrides}
+        self.lock = threading.Lock()
+        self.prompts = []
+        self.prompts_path = None
+        self.prompts_mtime = None
+        self.prompt_index = 0
+        self.prompt_started = time.monotonic()
+        self.reload()
+
+    def reload(self):
+        self.reload_settings()
+        self.reload_prompts()
+
+    def reload_settings(self):
+        try:
+            mtime = self.path.stat().st_mtime
+        except FileNotFoundError:
+            return
+        if mtime == self.mtime:
+            return
+        self.mtime = mtime
+        try:
+            data = json.loads(self.path.read_text())
+        except Exception as exc:
+            print(f"settings not reloaded ({exc})", flush=True)
+            return
+        with self.lock:
+            self.values = {**DEFAULT_SETTINGS, **data, **self.overrides}
+        print(f"settings: {json.dumps(self.values, ensure_ascii=False)}", flush=True)
+
+    def reload_prompts(self):
+        path = ROOT / str(self.get()["prompts_file"])
+        try:
+            mtime = path.stat().st_mtime
+        except FileNotFoundError:
+            if self.prompts or self.prompts_path is None:
+                print(f"prompts file missing: {path}", flush=True)
+            with self.lock:
+                self.prompts = []
+                self.prompts_path = path
+                self.prompts_mtime = None
+            return
+        if path == self.prompts_path and mtime == self.prompts_mtime:
+            return
+        prompts = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        with self.lock:
+            self.prompts = prompts
+            self.prompts_path = path
+            self.prompts_mtime = mtime
+            self.prompt_index %= max(1, len(prompts))
+        print(f"loaded {len(prompts)} prompts from {path.name}", flush=True)
+
+    def get(self):
+        with self.lock:
+            return dict(self.values)
+
+    def all_prompts(self):
+        """The same list object until the prompts file changes."""
+        with self.lock:
+            return self.prompts
+
+    def current_prompt(self):
+        """Returns (prompt, index, count), moving on every prompt_cycle_time seconds."""
+        with self.lock:
+            if not self.prompts:
+                return str(self.values["prompt"]), 0, 0
+            now = time.monotonic()
+            if now - self.prompt_started >= max(1.0, float(self.values["prompt_cycle_time"])):
+                self.prompt_index = (self.prompt_index + 1) % len(self.prompts)
+                self.prompt_started = now
+            return self.prompts[self.prompt_index], self.prompt_index, len(self.prompts)
+
+
+def die_with_parent():
+    """Runs in the ffmpeg child, so that it does not outlive this process."""
+    try:
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+class Capture(threading.Thread):
+    """Keeps the newest camera frame, as a size x size RGB square."""
+
+    def __init__(self, settings, stop):
         super().__init__(daemon=True)
-        self.server = make_server(host, port, flask_app)
-        self.context = flask_app.app_context()
-        self.context.push()
+        self.settings = settings
+        self.stop = stop
+        cfg = settings.get()
+        self.device = str(cfg["camera_device"])
+        self.capture_size = (int(cfg["capture_width"]), int(cfg["capture_height"]))
+        self.camera_fps = int(cfg["camera_fps"])
+        self.controls = dict(cfg["camera_controls"] or {})
+        self.size = int(cfg["size"])
+        self.lock = threading.Lock()
+        self.frame = None
+        self.frame_id = 0
+        self.fps = 0.0
+        self.status = "starting"
+        self.process = None
+
+    def is_camera(self):
+        return self.device.startswith("/dev/")
+
+    def command(self):
+        if self.is_camera():
+            width, height = self.capture_size
+            source = ["-f", "v4l2", "-input_format", "mjpeg", "-framerate", str(self.camera_fps)]
+            source += ["-video_size", f"{width}x{height}", "-i", self.device]
+        elif self.device.startswith("lavfi:"):
+            source = ["-re", "-f", "lavfi", "-i", self.device.removeprefix("lavfi:")]
+        else:
+            source = ["-re", "-stream_loop", "-1", "-i", self.device]
+        # Whatever size the camera really gives, this is its centered square.
+        square = f"crop='min(iw,ih)':'min(iw,ih)',scale={self.size}:{self.size}:flags=area"
+        return [
+            *["ffmpeg", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"],
+            *source,
+            *["-an", "-sn", "-vf", square, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        ]
+
+    def apply_controls(self):
+        for name, value in self.controls.items():
+            result = subprocess.run(
+                ["v4l2-ctl", "-d", self.device, f"--set-ctrl={name}={value}"], capture_output=True, text=True, check=False
+            )
+            if result.returncode:
+                print(f"camera control {name}={value} not set: {result.stderr.strip()}", flush=True)
 
     def run(self):
-        self.server.serve_forever()
+        frame_bytes = self.size * self.size * 3
+        count = 0
+        last_t = time.perf_counter()
+        while not self.stop.is_set():
+            if self.is_camera() and not os.path.exists(self.device):
+                self.status = f"{self.device} not found"
+                self.fps = 0.0
+                time.sleep(1.0)
+                continue
+            if self.is_camera():
+                self.apply_controls()
+            self.process = subprocess.Popen(
+                self.command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=die_with_parent
+            )
+            print(f"capture started: {' '.join(self.process.args)}", flush=True)
+            while not self.stop.is_set():
+                data = self.process.stdout.read(frame_bytes)
+                if len(data) != frame_bytes:
+                    break
+                frame = np.frombuffer(data, np.uint8).reshape(self.size, self.size, 3)
+                # np.array copies, so the frame is writable and contiguous either way.
+                frame = np.array(frame[:, ::-1] if self.settings.get()["mirror"] else frame)
+                with self.lock:
+                    self.frame = frame
+                    self.frame_id += 1
+                self.status = "live"
+                count += 1
+                now = time.perf_counter()
+                if now - last_t >= 1.0:
+                    self.fps = count / (now - last_t)
+                    count = 0
+                    last_t = now
+            self.process.kill()
+            error = self.process.stderr.read().decode(errors="replace").strip()
+            self.process.wait()
+            if not self.stop.is_set():
+                self.status = "camera stopped; retrying"
+                self.fps = 0.0
+                print(f"{self.status}{': ' + error.splitlines()[-1] if error else ''}", flush=True)
+                time.sleep(1.0)
 
-    def shutdown(self):
-        self.server.shutdown()
-        self.context.pop()
+    def latest(self):
+        with self.lock:
+            return self.frame, self.frame_id
+
+    def close(self):
+        """Unblocks the read in run()."""
+        if self.process is not None:
+            self.process.kill()
 
 
-def create_prompt_app(webcam_app):
+class Audio:
+    """Plays audio/NN.wav for prompt NN. Does nothing if pygame or the file is missing."""
+
+    def __init__(self, enabled):
+        self.mixer = None
+        if not enabled:
+            return
+        try:
+            import pygame
+
+            pygame.mixer.init()
+            self.mixer = pygame.mixer
+        except Exception as exc:
+            print(f"no audio: {exc}", flush=True)
+
+    def play(self, index):
+        path = ROOT / "audio" / f"{index:02d}.wav"
+        if self.mixer is None or not path.exists():
+            return
+        try:
+            self.mixer.music.stop()
+            self.mixer.music.load(str(path))
+            self.mixer.music.play()
+            print(f"playing {path.name}", flush=True)
+        except Exception as exc:
+            print(f"could not play {path.name}: {exc}", flush=True)
+
+    def close(self):
+        if self.mixer is not None:
+            self.mixer.quit()
+
+
+def save_jpeg(path, frame):
+    cv2.imwrite(str(path), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+
+class Inference(threading.Thread):
+    def __init__(self, capture, settings, audio, stop):
+        super().__init__(daemon=True)
+        self.capture = capture
+        self.settings = settings
+        self.audio = audio
+        self.stop = stop
+        self.lock = threading.Lock()
+        self.output = None
+        self.output_id = 0
+        self.ready = False
+        self.status = "loading model"
+        self.ms = 0.0
+        self.fps = 0.0
+        self.stills_requested = False
+        self.save_frames = False
+        self.last_frame_saved = 0.0
+        self.jobs = queue.Queue()
+
+    def load(self):
+        from stylizer import Stylizer
+
+        cfg = self.settings.get()
+        started = time.perf_counter()
+        stylizer = Stylizer(
+            size=int(cfg["size"]),
+            seed=int(cfg["seed"]),
+            steps=int(cfg["steps"]),
+            strength=float(cfg["strength"]),
+            compiled=bool(cfg["compile_model"]),
+        )
+        stylizer.warmup()
+        print(f"model ready in {time.perf_counter() - started:.0f} s, compiled: {stylizer.compiled}", flush=True)
+        return stylizer
+
+    def generate(self, prompt):
+        """For the prompt server. Returns a Future of the stylized sample image."""
+        future = Future()
+        self.jobs.put((prompt, future))
+        return future
+
+    def run_jobs(self, stylizer):
+        while not self.jobs.empty():
+            prompt, future = self.jobs.get()
+            try:
+                image = cv2.imread(str(SAMPLE_IMAGE))
+                if image is None:
+                    raise FileNotFoundError(f"Sample image not found at {SAMPLE_IMAGE}")
+                image = cv2.resize(cv2.cvtColor(image, cv2.COLOR_BGR2RGB), (stylizer.size, stylizer.size), interpolation=cv2.INTER_AREA)
+                future.set_result(stylizer(image, prompt))
+            except Exception as exc:
+                future.set_exception(exc)
+
+    def save_stills(self, frame, output, prompt):
+        STILLS_DIR.mkdir(exist_ok=True)
+        name = time.strftime("%Y%m%d-%H%M%S")
+        save_jpeg(STILLS_DIR / f"{name}-input.jpg", frame)
+        save_jpeg(STILLS_DIR / f"{name}-output.jpg", output)
+        print(f"saved stills/{name}-input.jpg and -output.jpg: {prompt}", flush=True)
+
+    def maybe_save_frame(self, frame):
+        now = time.time()
+        if now - self.last_frame_saved < SAVE_FRAME_INTERVAL:
+            return
+        self.last_frame_saved = now
+        FRAMES_DIR.mkdir(exist_ok=True)
+        path = FRAMES_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}.png"
+        cv2.imwrite(str(path), cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+        print(f"saved {path.relative_to(ROOT)}", flush=True)
+
+    def latest(self):
+        with self.lock:
+            return self.output, self.output_id
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                stylizer = self.load()
+                break
+            except Exception as exc:
+                self.status = f"model load failed: {exc}"
+                print(self.status, flush=True)
+                time.sleep(5.0)
+        else:
+            return
+
+        last_id = -1
+        shown_index = None
+        prepared = None
+        times = []
+        last_t = time.perf_counter()
+        while not self.stop.is_set():
+            self.run_jobs(stylizer)
+            prompts = self.settings.all_prompts()
+            if prompts is not prepared:
+                stylizer.prepare(prompts)
+                prepared = prompts
+            frame, frame_id = self.capture.latest()
+            if frame is None or frame_id == last_id:
+                time.sleep(0.001)
+                continue
+            last_id = frame_id
+            prompt, index, count = self.settings.current_prompt()
+            if index != shown_index:
+                shown_index = index
+                print(f"prompt {index + 1}/{count}: {prompt}", flush=True)
+                self.audio.play(index)
+            started = time.perf_counter()
+            try:
+                output = stylizer(frame, prompt)
+            except Exception as exc:
+                self.status = f"inference failed: {exc}"
+                print(self.status, flush=True)
+                time.sleep(0.5)
+                continue
+            times.append((time.perf_counter() - started) * 1000.0)
+            with self.lock:
+                self.output = output
+                self.output_id += 1
+            self.ready = True
+            self.status = "running"
+            if self.stills_requested:
+                self.stills_requested = False
+                self.save_stills(frame, output, prompt)
+            if self.save_frames:
+                self.maybe_save_frame(frame)
+
+            now = time.perf_counter()
+            if now - last_t >= LOG_INTERVAL:
+                self.ms = float(np.mean(times))
+                self.fps = len(times) / (now - last_t)
+                print(
+                    f"output {self.fps:.1f} fps, model {self.ms:.1f} ms (max {max(times):.1f}), "
+                    f"capture {self.capture.fps:.1f} fps",
+                    flush=True,
+                )
+                times = []
+                last_t = now
+
+
+def create_prompt_app(inference):
+    from flask import Flask, jsonify, request, send_file
+
     app = Flask(__name__)
-    processor = webcam_app.processor
-
-    def load_sample_image():
-        if not os.path.exists(PROMPT_SAMPLE_IMAGE):
-            raise FileNotFoundError(f"Sample image not found at {PROMPT_SAMPLE_IMAGE}")
-        image = Image.open(PROMPT_SAMPLE_IMAGE).convert("RGB")
-        if image.size != (INPUT_SIZE, INPUT_SIZE):
-            image = image.resize((INPUT_SIZE, INPUT_SIZE), Image.LANCZOS)
-        return np.asarray(image, dtype=np.float32) / 255.0
 
     @app.post("/generate")
     def generate():
@@ -69,530 +456,175 @@ def create_prompt_app(webcam_app):
         prompt = payload.get("prompt", "").strip()
         if not prompt:
             return jsonify({"error": "Prompt is required"}), 400
+        if not inference.ready:
+            return jsonify({"error": "The model is still loading"}), 503
         try:
-            base_image = load_sample_image()
-            processed = processor(base_image, prompt)
-            processed = np.clip(processed, 0.0, 1.0)
-            pil_image = Image.fromarray((processed * 255).astype(np.uint8))
-            buffer = io.BytesIO()
-            pil_image.save(buffer, format="JPEG")
-            buffer.seek(0)
-            return send_file(
-                buffer,
-                mimetype="image/jpeg",
-                as_attachment=False,
-                download_name="result.jpg",
-            )
-        except FileNotFoundError as exc:
-            return jsonify({"error": str(exc)}), 500
+            image = inference.generate(prompt).result(timeout=30)
         except Exception as exc:
             return jsonify({"error": f"Failed to generate image: {exc}"}), 500
+        _, encoded = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+        return send_file(io.BytesIO(encoded.tobytes()), mimetype="image/jpeg", download_name="result.jpg")
 
     @app.get("/save-state")
     def get_save_state():
-        return jsonify({"enabled": bool(webcam_app.save_frames_enabled)})
+        return jsonify({"enabled": inference.save_frames})
 
     @app.post("/save-state")
     def set_save_state():
-        payload = request.get_json(force=True, silent=True) or {}
-        enabled = payload.get("enabled")
+        enabled = (request.get_json(force=True, silent=True) or {}).get("enabled")
         if not isinstance(enabled, bool):
             return jsonify({"error": "'enabled' must be a boolean"}), 400
-        webcam_app.save_frames_enabled = enabled
-        return jsonify({"enabled": webcam_app.save_frames_enabled})
+        inference.save_frames = enabled
+        return jsonify({"enabled": inference.save_frames})
 
     @app.get("/")
     def index():
-        if not os.path.exists(PROMPT_FRONTEND_PATH):
-            return jsonify({"error": "Frontend file missing"}), 500
-        return send_file(PROMPT_FRONTEND_PATH, mimetype="text/html")
+        return send_file(PROMPT_FRONTEND, mimetype="text/html")
 
     return app
 
-class WebcamApp:
-    def __init__(self):
-        self.frame_count = 0
-        self.last_fps_time = time.time()
-        self.display_frame_count = 0
-        self.last_display_fps_time = time.time()
-        
-        self.settings_file = 'settings.json'
-        self.last_settings_mtime = 0
-        self.load_settings()
-        
-        self.processor = DiffusionProcessor(local_files_only=True, gpu_id=0, use_compel=True)
-        self.overlay_texture = None
-        self.overlay_path = os.path.join(os.path.dirname(__file__), 'overlay.png')
-        self.frames_dir = os.path.join(os.path.dirname(__file__), 'frames')
-        os.makedirs(self.frames_dir, exist_ok=True)
-        self.save_interval = 5.0  # seconds between saved frames
-        self.last_save_time = 0.0
-        self.save_frames_enabled = False
-        
-        self.shutdown = threading.Event()
-        self.frame_buffer = None
-        self.frame_lock = threading.Lock()
-        self.texture_needs_update = False
-        self.ffmpeg_pipe = None
-        self.reconnect_event = threading.Event()
-        self.is_connected = False
-        self.prompt_server = None
-        
-        # Initialize pygame mixer for audio
-        for attempt in range(3):
-            try:
-                pygame.mixer.init()
-                break
-            except pygame.error:
-                print("Failed to initialize pygame mixer. Retrying...", flush=True)
-                time.sleep(1)
-        print("Successfully initialized pygame mixer", flush=True)
-        
-        # Load prompts and initialize prompt state
-        self.prompts = self.load_prompts()
-        self.current_prompt_idx = 0
-        self.last_prompt_change = None
-        
-        signal.signal(signal.SIGINT, self.signal_handler)
-        signal.signal(signal.SIGTERM, self.signal_handler)
-        
-        self.setup_window()
-        self.load_overlay_texture()
-        self.capture_thread = threading.Thread(target=self.capture_loop, daemon=True)
-        pyglet.clock.schedule_interval(self.check_settings, 1.0)
-        self.start_prompt_server()
 
-    def signal_handler(self, signum, frame):
-        print(f"\nReceived signal {signum}, shutting down gracefully...")
-        self.shutdown.set()
-        pyglet.app.exit()
-
-    def setup_window(self):
-        screens = pyglet.display.get_display().get_screens()
-        screen = screens[-1]
-        try:
-            self.window = pyglet.window.Window(fullscreen=True, config=config, vsync=True, display=0, screen=screen)
-        except pyglet.window.NoSuchConfigException:
-            try:
-                self.window = pyglet.window.Window(fullscreen=True, vsync=True)
-            except Exception as e:
-                print(f"Failed to create fullscreen window: {e}")
-                self.window = pyglet.window.Window(width=1920, height=1080, vsync=True)
-        
-        # Hide the system cursor so it doesn't distract during display
-        try:
-            self.window.set_mouse_visible(False)
-        except Exception as e:
-            print(f"Warning: Unable to hide cursor: {e}")
-        
-        # Verify window resolution
-        actual_width = self.window.width
-        actual_height = self.window.height
-        expected_width = 1920
-        expected_height = 1080
-        
-        print(f"Window created with resolution: {actual_width}x{actual_height}", flush=True)
-        
-        if actual_width == expected_width and actual_height == expected_height:
-            print(f"Resolution verified: {actual_width}x{actual_height} (correct)", flush=True)
-        else:
-            print(f"WARNING: Expected {expected_width}x{expected_height}, but got {actual_width}x{actual_height}", flush=True)
-        
-        glEnable(GL_BLEND)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-        
-        self.window.event(self.on_draw)
-        self.window.event(self.on_key_press)
-
-    def load_overlay_texture(self):
-        try:
-            if not os.path.exists(self.overlay_path):
-                print(f"Overlay file not found at {self.overlay_path}")
-                return
-            overlay_image = pyglet.image.load(self.overlay_path)
-            self.overlay_texture = overlay_image.get_texture()
-            self.overlay_texture.anchor_x = 0
-            self.overlay_texture.anchor_y = 0
-            print("Overlay texture loaded successfully")
-        except Exception as e:
-            print(f"Error loading overlay texture: {e}")
-            self.overlay_texture = None
-
-    def load_settings(self):
-        try:
-            with open(self.settings_file, 'r') as f:
-                settings = json.load(f)
-                self.camera_fps = settings.get("camera_fps", 20)
-                self.prompt_cycle_time = settings.get("prompt_cycle_time", 10)
-        except FileNotFoundError:
-            print(f"Error: Settings file '{self.settings_file}' not found.")
-            print("This script requires a settings file to control its behavior.")
-            sys.exit(1)
-        except (json.JSONDecodeError, KeyError) as e:
-            print(f"Error: Invalid settings file '{self.settings_file}': {e}")
-            print("Please check the JSON format and required fields.")
-            sys.exit(1)
-
-    def load_prompts(self):
-        try:
-            with open('prompts.txt', 'r') as f:
-                return [line.strip() for line in f if line.strip()]
-        except FileNotFoundError:
-            return ["A beautiful portrait"]
-
-    def start_prompt_server(self):
-        if self.prompt_server is not None:
-            return
-        try:
-            flask_app = create_prompt_app(self)
-            self.prompt_server = PromptServer(flask_app)
-            self.prompt_server.start()
-            address = f"http://{PROMPT_SERVER_HOST}:{PROMPT_SERVER_PORT}"
-            print(f"Prompt server running at {address}", flush=True)
-        except Exception as e:
-            print(f"Failed to start prompt server: {e}", flush=True)
-            self.prompt_server = None
-
-    def stop_prompt_server(self):
-        if not self.prompt_server:
-            return
-        try:
-            self.prompt_server.shutdown()
-            print("Prompt server stopped", flush=True)
-        except Exception as e:
-            print(f"Error stopping prompt server: {e}", flush=True)
-        finally:
-            self.prompt_server = None
-
-    def get_current_prompt(self):
-        current_time = time.time()
-        if self.last_prompt_change is None or current_time - self.last_prompt_change >= self.prompt_cycle_time:
-            n = len(self.prompts)
-            self.current_prompt_idx = (self.current_prompt_idx + 1) % n
-            self.last_prompt_change = current_time
-            
-            # Play corresponding audio file when prompt changes
-            try:
-                audio_idx = self.current_prompt_idx
-                audio_file = f"audio/{audio_idx:02d}.wav"
-                if os.path.exists(audio_file):
-                    pygame.mixer.music.stop()
-                    pygame.mixer.music.load(audio_file)
-                    pygame.mixer.music.play()
-                print(f"Playing audio: {audio_file} ({self.current_prompt_idx} of {n})", flush=True)
-            except Exception as e:
-                print(f"Error playing audio: {str(e)}", flush=True)
-            
-        return self.prompts[self.current_prompt_idx]
-
-    def check_settings(self, dt):
-        try:
-            try:
-                settings_mtime = os.path.getmtime(self.settings_file)
-                if settings_mtime > self.last_settings_mtime:
-                    self.last_settings_mtime = settings_mtime
-                    self.load_settings()
-            except OSError:
-                pass
-        except Exception as e:
-            print(f"Error in check_settings: {str(e)}")
-
-    def check_webcam_available(self):
-        """Check if /dev/video0 exists and is accessible"""
-        return os.path.exists('/dev/video0')
-
-    def setup_ffmpeg_pipe(self):
-        if not self.check_webcam_available():
-            print("Webcam device /dev/video0 not found")
-            return False
-            
-        crop_x = (CAPTURE_WIDTH - CROP_SIZE) // 2
-        crop_y = (CAPTURE_HEIGHT - CROP_SIZE) // 2
-        
-        ffmpeg_cmd = (
-            f"ffmpeg -hide_banner -loglevel error "
-            f"-f v4l2 -input_format mjpeg -framerate {self.camera_fps} "
-            f"-video_size {CAPTURE_WIDTH}x{CAPTURE_HEIGHT} -i /dev/video0 "
-            f"-vf crop={CROP_SIZE}:{CROP_SIZE}:{crop_x}:{crop_y},"
-            f"scale={INPUT_SIZE}:{INPUT_SIZE} "
-            "-f rawvideo -pix_fmt rgb24 -"
-        )
-        
-        try:
-            self.ffmpeg_pipe = subprocess.Popen(
-                ffmpeg_cmd.split(), 
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.DEVNULL
-            )
-            print(f"FFmpeg pipe started: {ffmpeg_cmd}")
-            self.is_connected = True
-            return True
-        except FileNotFoundError:
-            print("Error: ffmpeg not found. Please install ffmpeg.")
-            return False
-        except Exception as e:
-            print(f"Error starting FFmpeg pipe: {e}")
-            return False
-
-    def cleanup_ffmpeg_pipe(self):
-        if self.ffmpeg_pipe:
-            print("Cleaning up ffmpeg process...")
-            try:
-                self.ffmpeg_pipe.terminate()
-                try:
-                    self.ffmpeg_pipe.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    print("FFmpeg process didn't terminate gracefully, forcing kill...")
-                    self.ffmpeg_pipe.kill()
-                    self.ffmpeg_pipe.wait()
-                finally:
-                    self.ffmpeg_pipe.stdout.close()
-                    self.ffmpeg_pipe = None
-                    self.is_connected = False
-                    print("FFmpeg process cleaned up successfully")
-            except Exception as e:
-                print(f"Error during FFmpeg cleanup: {e}")
-
-    def attempt_reconnection(self):
-        """Attempt to reconnect to the webcam"""
-        print("Attempting to reconnect to webcam...")
-        
-        # Clean up existing pipe
-        self.cleanup_ffmpeg_pipe()
-        
-        # Wait a bit before attempting reconnection
-        time.sleep(RECONNECT_DELAY)
-        
-        # Try to reconnect
-        if self.setup_ffmpeg_pipe():
-            print("Successfully reconnected to webcam")
-            return True
-        else:
-            print("Failed to reconnect to webcam")
-            return False
-
-    def capture_loop(self):
-        if not self.setup_ffmpeg_pipe():
-            print("Initial webcam setup failed")
-            return
-        
-        consecutive_failures = 0
-        
-        try:
-            while not self.shutdown.is_set():
-                if not self.is_connected or not self.ffmpeg_pipe:
-                    # Try to reconnect indefinitely
-                    if self.attempt_reconnection():
-                        consecutive_failures = 0
-                    else:
-                        consecutive_failures += 1
-                        time.sleep(RECONNECT_DELAY)
-                        continue
-                
-                try:
-                    frame_data = self.ffmpeg_pipe.stdout.read(INPUT_SIZE * INPUT_SIZE * 3)
-                    if not frame_data:
-                        # Check if process is still alive
-                        if self.ffmpeg_pipe.poll() is not None:
-                            print("FFmpeg process terminated unexpectedly")
-                            self.is_connected = False
-                            consecutive_failures += 1
-                            continue
-                        time.sleep(0.01)
-                        continue
-
-                    # Reset failure counter on successful read
-                    consecutive_failures = 0
-
-                    try:
-                        frame = np.frombuffer(frame_data, dtype=np.uint8).reshape(INPUT_SIZE, INPUT_SIZE, 3)
-                    except ValueError as e:
-                        print(f"Error reshaping frame data: {e}")
-                        continue
-                    
-                    try:
-                        raw_frame = frame.copy()
-                        frame = np.float32(frame) / 255.0
-                        processed_frame = self.processor(frame, self.get_current_prompt())
-                        processed_frame = np.uint8(processed_frame * 255)
-                        if self.save_frames_enabled:
-                            self.maybe_save_frame(raw_frame)
-                    except Exception as e:
-                        print(f"Error processing frame: {e}")
-                        continue
-                    
-                    with self.frame_lock:
-                        self.frame_buffer = processed_frame.copy()
-                        self.texture_needs_update = True
-                    
-                    self.display_frame_count += 1
-                    current_time = time.time()
-                    if current_time - self.last_display_fps_time >= 10.0:
-                        display_fps = self.display_frame_count / (current_time - self.last_display_fps_time)
-                        print(f"Capture FPS: {display_fps:.2f}")
-                        self.display_frame_count = 0
-                        self.last_display_fps_time = current_time
-
-                except (OSError, IOError) as e:
-                    print(f"IO Error in capture loop: {e}")
-                    self.is_connected = False
-                    consecutive_failures += 1
-                    continue
-                except Exception as e:
-                    print(f"Error in capture loop: {e}")
-                    consecutive_failures += 1
-                    continue
-
-        except Exception as e:
-            print(f"Error in capture loop: {e}")
-        finally:
-            self.cleanup_ffmpeg_pipe()
-        
-    def on_draw(self):
-        self.frame_count += 1
-        current_time = time.time()
-        
-        if current_time - self.last_fps_time >= 10.0:
-            fps = self.frame_count / (current_time - self.last_fps_time)
-            print(f"Display FPS: {fps:.2f}")
-            self.frame_count = 0
-            self.last_fps_time = current_time
-            
-        try:
-            glClearColor(1.0, 1.0, 1.0, 1.0)  # Set clear color to white (R, G, B, A)
-            self.window.clear()
-            
-            window_width = self.window.width
-            window_height = self.window.height
-            
-            with self.frame_lock:
-                if self.texture_needs_update and self.frame_buffer is not None:
-                    try:
-                        image = pyglet.image.ImageData(
-                            INPUT_SIZE, INPUT_SIZE,
-                            'RGB', self.frame_buffer.tobytes(),
-                            pitch=INPUT_SIZE * 3
-                        )
-                        texture = image.get_texture().get_transform(flip_y=True, flip_x=True)
-                        texture.anchor_x = 0
-                        texture.anchor_y = 0
-                        
-                        self.current_texture = texture
-                        self.texture_needs_update = False
-                        
-                    except Exception as e:
-                        print(f"Error creating texture: {e}")
-                        self.texture_needs_update = False
-            
-            if hasattr(self, 'current_texture') and self.current_texture is not None:
-                try:
-                    # Calculate center position for 768x768 image on 1920x1080 screen
-                    image_x = (window_width - DISPLAY_SIZE) // 2
-                    image_y = (window_height - DISPLAY_SIZE) // 2
-                    # Blit at native 768x768 size (pixel-perfect) at center position
-                    self.current_texture.blit(image_x, image_y, width=DISPLAY_SIZE, height=DISPLAY_SIZE)
-                except Exception as e:
-                    print(f"Error blitting texture: {e}")
-                    try:
-                        self.current_texture.delete()
-                    except:
-                        pass
-                    self.current_texture = None
-            else:
-                # Display connection status when no texture is available
-                if not self.is_connected:
-                    label = pyglet.text.Label(
-                        'Webcam disconnected - attempting to reconnect...',
-                        font_name='Arial',
-                        font_size=16,
-                        x=window_width//2, y=window_height//2,
-                        anchor_x='center', anchor_y='center',
-                        color=(255, 255, 255, 255)
-                    )
-                    label.draw()
-            
-            if self.overlay_texture is not None:
-                try:
-                    overlay_x = (window_width - OVERLAY_SIZE) // 2
-                    overlay_y = (window_height - OVERLAY_SIZE) // 2
-                    self.overlay_texture.blit(
-                        overlay_x,
-                        overlay_y,
-                        width=OVERLAY_SIZE,
-                        height=OVERLAY_SIZE
-                    )
-                except Exception as e:
-                    print(f"Error drawing overlay: {e}")
-                    self.overlay_texture = None
-                    
-        except Exception as e:
-            print(f"Error in on_draw: {e}")
-
-    def on_key_press(self, symbol, modifiers):
-        if symbol == pyglet.window.key.ESCAPE:
-            self.shutdown.set()
-            pyglet.app.exit()
-
-    def maybe_save_frame(self, frame_array):
-        """Persist a processed frame to disk on the configured interval."""
-        current_time = time.time()
-        if current_time - self.last_save_time < self.save_interval:
-            return
-
-        self.last_save_time = current_time
-        filename = time.strftime("%Y%m%d-%H%M%S")
-        filepath = os.path.join(self.frames_dir, f"{filename}.png")
-
-        try:
-            Image.fromarray(frame_array).save(filepath, format="PNG")
-            print(f"Saved frame to {filepath}", flush=True)
-        except Exception as e:
-            print(f"Error saving frame: {e}", flush=True)
-
-    def run(self):
-        print("Starting webcam application...")
-        self.capture_thread.start()
-        try:
-            pyglet.app.run()
-        except KeyboardInterrupt:
-            print("\nKeyboardInterrupt received, shutting down...")
-        except Exception as e:
-            print(f"Unexpected error: {e}")
-        finally:
-            print("Cleaning up resources...")
-            self.shutdown.set()
-            
-            if self.capture_thread.is_alive():
-                print("Waiting for capture thread to finish...")
-                self.capture_thread.join(timeout=3)
-                if self.capture_thread.is_alive():
-                    print("Warning: Capture thread did not finish gracefully")
-            
-            self.cleanup_ffmpeg_pipe()
-            self.stop_prompt_server()
-            
-            # Clean up pygame
-            try:
-                pygame.mixer.quit()
-            except Exception as e:
-                print(f"Error cleaning up pygame: {e}")
-            
-            if hasattr(self, 'current_texture') and self.current_texture:
-                try:
-                    self.current_texture.delete()
-                except Exception as e:
-                    print(f"Error deleting texture during cleanup: {e}")
-            
-            print("Cleanup completed successfully")
-
-if __name__ == '__main__':
+def start_prompt_server(inference, port):
+    """Returns the server, or None if it could not be started."""
     try:
-        app = WebcamApp()
-        app.run()
-    except KeyboardInterrupt:
-        print("\nExiting due to KeyboardInterrupt")
-    except Exception as e:
-        print(f"Fatal error: {e}")
-        sys.exit(1)
+        from werkzeug.serving import make_server
+
+        server = make_server("0.0.0.0", int(port), create_prompt_app(inference), threaded=True)
+    except Exception as exc:
+        print(f"no prompt server: {exc}", flush=True)
+        return None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"prompt server on port {port}", flush=True)
+    return server
+
+
+class Display:
+    def __init__(self, capture, inference, settings):
+        self.capture = capture
+        self.inference = inference
+        self.settings = settings
+        cfg = settings.get()
+        self.size = int(cfg["size"])
+        self.show_raw = False
+        self.show_status = bool(cfg["show_status"])
+        self.showing = None  # "raw" or "processed"
+        self.shown_id = None  # (showing, id) of the frame in the texture
+        self.draw_count = 0
+        self.draw_fps = 0.0
+        self.last_draw_t = time.perf_counter()
+
+        screens = pyglet.display.get_display().get_screens()
+        screen = screens[-1 if cfg["screen"] is None else int(cfg["screen"])]
+        print(f"screens: {[(s.x, s.y, s.width, s.height) for s in screens]}; using {screen.x},{screen.y}", flush=True)
+        self.window = pyglet.window.Window(fullscreen=True, screen=screen, caption="Transformirror", vsync=True)
+        self.window.set_mouse_visible(False)
+        self.window.push_handlers(on_draw=self.on_draw, on_key_press=self.on_key_press)
+        print(f"window: {self.window.width}x{self.window.height}", flush=True)
+
+        self.texture = pyglet.image.Texture.create(self.size, self.size)
+        glBindTexture(GL_TEXTURE_2D, self.texture.id)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        self.overlay = None
+        if cfg["overlay"]:
+            try:
+                self.overlay = pyglet.image.load(str(ROOT / cfg["overlay"])).get_texture()
+            except Exception as exc:
+                print(f"overlay not loaded: {exc}", flush=True)
+        self.label = pyglet.text.Label(
+            "", font_size=14, x=20, y=20, anchor_y="bottom", color=(200, 200, 200, 255), multiline=True, width=1800
+        )
+
+    def update_texture(self):
+        if self.inference.ready and not self.show_raw:
+            frame, frame_id = self.inference.latest()
+            showing = "processed"
+        else:
+            frame, frame_id = self.capture.latest()
+            showing = "raw"
+        if frame is None:
+            return
+        if (showing, frame_id) != self.shown_id:
+            image = pyglet.image.ImageData(self.size, self.size, "RGB", frame.tobytes(), pitch=-self.size * 3)
+            self.texture.blit_into(image, 0, 0, 0)
+            self.shown_id = (showing, frame_id)
+        self.showing = showing
+
+    def image_rect(self, cfg):
+        """Where the square goes: (x, y, side). Centered, and never stretched."""
+        width, height = self.window.width, self.window.height
+        side = min(width, height) if cfg["display"] == "fit" else self.size
+        return (width - side) // 2, (height - side) // 2, side
+
+    def on_draw(self):
+        cfg = self.settings.get()
+        red, green, blue = (float(c) / 255.0 for c in cfg["background"])
+        glClearColor(red, green, blue, 1.0)
+        self.window.clear()
+        self.update_texture()
+        x, y, side = self.image_rect(cfg)
+        if self.showing is not None:
+            self.texture.blit(x, y, width=side, height=side)
+        if self.overlay is not None:
+            self.overlay.blit(x, y, width=side, height=side)
+        if self.show_status:
+            prompt, index, count = self.settings.current_prompt()
+            self.label.text = (
+                f"capture: {self.capture.status} {self.capture.fps:.1f} fps   "
+                f"model: {self.inference.status} {self.inference.ms:.0f} ms, {self.inference.fps:.1f} fps   "
+                f"showing: {self.showing or 'none'}   display {self.draw_fps:.0f} fps\n"
+                f"prompt {index + 1}/{count}: {prompt}"
+            )
+            self.label.draw()
+
+        self.draw_count += 1
+        now = time.perf_counter()
+        if now - self.last_draw_t >= 1.0:
+            self.draw_fps = self.draw_count / (now - self.last_draw_t)
+            self.draw_count = 0
+            self.last_draw_t = now
+
+    def on_key_press(self, symbol, _modifiers):
+        if symbol == pyglet.window.key.ESCAPE:
+            pyglet.app.exit()
+        elif symbol == pyglet.window.key.R:
+            self.show_raw = not self.show_raw
+        elif symbol == pyglet.window.key.S:
+            self.show_status = not self.show_status
+        return pyglet.event.EVENT_HANDLED
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--settings", default=str(ROOT / "settings.json"))
+    parser.add_argument("--no-compile", action="store_true", help="skip stable-fast, whatever settings.json says")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+
+    settings = Settings(args.settings, {"compile_model": False} if args.no_compile else None)
+    cfg = settings.get()
+    stop = threading.Event()
+    audio = Audio(cfg["audio"])
+    capture = Capture(settings, stop)
+    inference = Inference(capture, settings, audio, stop)
+    capture.start()
+    inference.start()
+    server = start_prompt_server(inference, cfg["prompt_server_port"]) if cfg["prompt_server_port"] else None
+
+    display = Display(capture, inference, settings)
+    pyglet.clock.schedule_interval(lambda _dt: settings.reload(), 1.0)
+    signal.signal(signal.SIGTERM, lambda *_: pyglet.app.exit())
+    signal.signal(signal.SIGINT, lambda *_: pyglet.app.exit())
+    signal.signal(signal.SIGUSR1, lambda *_: setattr(inference, "stills_requested", True))
+    try:
+        pyglet.app.run(1 / 60)
     finally:
-        print("Application terminated") 
+        stop.set()
+        capture.close()
+        if server is not None:
+            server.shutdown()
+        audio.close()
+
+
+if __name__ == "__main__":
+    main()

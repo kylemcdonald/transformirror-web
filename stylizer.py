@@ -102,6 +102,12 @@ class Stylizer:
             self.prompt_cache[prompt] = result
         return self.prompt_cache[prompt]
 
+    def prepare(self, prompts):
+        """Embeds prompts ahead of time, so that a prompt change does not cost a frame."""
+        with torch.inference_mode():
+            for prompt in prompts[: self.prompt_cache.max_size]:
+                self.embed(prompt)
+
     def set_prompt(self, prompt):
         if prompt != self.prompt:
             with torch.inference_mode():
