@@ -8,9 +8,9 @@ The `odaiba` branch runs the installation on a single machine with an RTX 4090, 
 ./run-local.sh
 ```
 
-`local_direct.py` captures the Brio at 3840x2160, takes the centered 2160x2160 square, scales it to 1024x1024, runs SDXL Turbo image-to-image at 1024x1024 and draws the result in the center of the screen, pixel for pixel, on black. Nothing is stretched. Its docstring lists the keys and what else it does.
+`local_direct.py` captures the Brio at 3840x2160, takes the centered 2160x2160 square, scales it to 1024x1024, runs SDXL Turbo image-to-image at 1024x1024 and draws the result from the top-left of the IMAGENICS display, pixel for pixel, on black. Nothing is stretched. Its docstring lists the keys and what else it does.
 
-* `settings.json` holds the settings. `local_direct.py` lists all of them with their defaults. `"display": "fit"` scales the square to the height of the screen instead, and `"show_status": true` (or the S key) shows the frame rates on screen.
+* `settings.json` holds the settings. `local_direct.py` lists all of them with their defaults. `"screen": "IMAGENICS Co., Ltd."` selects the display by EDID, `"display_position": "top-left"` anchors the square at its top-left, and `"display": "fixed"` with `"display_size": 576` draws it at 576x576. `"show_status": true` (or the S key) shows the frame rates on screen.
 * `prompts.txt` holds one prompt per line. Each is shown for `prompt_cycle_time` seconds. If `audio/00.wav`, `audio/01.wav` and so on exist, each is played when its prompt comes up.
 * `kill -USR1 <pid>` saves the current camera frame and its result to `stills/`.
 * `python benchmark.py` times the model alone. Stop the mirror first.

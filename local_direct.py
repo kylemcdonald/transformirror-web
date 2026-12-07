@@ -3,7 +3,7 @@
 The camera (a Logitech Brio 4K) is captured with ffmpeg, which takes the centered
 square of the picture and scales it to size x size (1024). Each frame is stylized
 at that size with the current prompt (see stylizer.py) and drawn in the center of
-the screen, pixel for pixel, on a black background. Nothing is stretched. Set
+the top-left of the IMAGENICS screen, pixel for pixel, on a black background. Nothing is stretched. Set
 "display" to "fit" to scale the square up to the height of the screen instead.
 
 The whole piece runs at camera_fps (15). The model can do 18 frames a second on an
@@ -33,6 +33,7 @@ import io
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import threading
@@ -83,8 +84,12 @@ DEFAULT_SETTINGS = {
     "steps": 2,
     "seed": 0,
     "compile_model": True,
-    "display": "native",  # "native": one image pixel per screen pixel. "fit": scaled to the screen.
-    "screen": None,  # index of the screen to use. None is the last one.
+    "display": "fixed",  # "native", "fit", or the fixed display_size below.
+    "display_size": 576,
+    # A screen index or an xrandr output/vendor/display name. The EDID vendor IMG
+    # is exposed as IMAGENICS Co., Ltd., so this remains stable if the HDMI port changes.
+    "screen": "IMAGENICS Co., Ltd.",
+    "display_position": "top-left",  # "top-left" or "center"
     "background": [0, 0, 0],
     "overlay": None,  # a PNG drawn over the image and scaled to it, such as overlay-tokyo-bay.png
     "audio": True,
@@ -99,6 +104,106 @@ PROMPT_FRONTEND = ROOT / "prompt_app_frontend.html"
 SAVE_FRAME_INTERVAL = 5.0  # seconds between saved camera frames, when switched on
 STATS_INTERVAL = 2.0  # seconds that the model's frame rate is averaged over
 LOG_INTERVAL = 10.0
+
+EDID_VENDOR_NAMES = {
+    "IMG": "IMAGENICS Co., Ltd.",
+}
+
+
+def _edid_text(edid_hex):
+    """Return (three-letter vendor, monitor name) from xrandr EDID hex."""
+    try:
+        edid = bytes.fromhex(edid_hex)
+    except ValueError:
+        return None, None
+    if len(edid) < 10:
+        return None, None
+    vendor_word = int.from_bytes(edid[8:10], "big")
+    vendor = "".join(chr(((vendor_word >> shift) & 0x1F) + 64) for shift in (10, 5, 0))
+    monitor_name = None
+    for offset in range(54, min(len(edid), 126), 18):
+        descriptor = edid[offset : offset + 18]
+        if descriptor[:5] == b"\x00\x00\x00\xfc\x00":
+            monitor_name = descriptor[5:18].decode("ascii", errors="ignore").strip(" \n\x00")
+            break
+    return vendor, monitor_name
+
+
+def xrandr_outputs():
+    """Read connected X11 outputs and their EDID identities."""
+    try:
+        text = subprocess.check_output(["xrandr", "--props"], text=True, stderr=subprocess.STDOUT)
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        print(f"xrandr output lookup unavailable: {exc}", flush=True)
+        return []
+
+    outputs = []
+    current = None
+    reading_edid = False
+    for line in text.splitlines():
+        match = re.match(r"^(\S+) connected(?: primary)? (\d+)x(\d+)([+-]\d+)([+-]\d+)", line)
+        if match:
+            current = {
+                "output": match.group(1),
+                "width": int(match.group(2)),
+                "height": int(match.group(3)),
+                "x": int(match.group(4)),
+                "y": int(match.group(5)),
+                "edid": "",
+            }
+            outputs.append(current)
+            reading_edid = False
+            continue
+        if current is None:
+            continue
+        if line.strip() == "EDID:":
+            reading_edid = True
+            continue
+        if reading_edid:
+            chunk = line.strip()
+            if re.fullmatch(r"[0-9a-fA-F]{32}", chunk):
+                current["edid"] += chunk
+                continue
+            reading_edid = False
+
+    for output in outputs:
+        vendor, monitor_name = _edid_text(output.pop("edid"))
+        output["vendor"] = vendor
+        output["vendor_name"] = EDID_VENDOR_NAMES.get(vendor)
+        output["monitor_name"] = monitor_name
+    return outputs
+
+
+def select_screen(screens, selector):
+    """Select a pyglet screen by index or connected display identity."""
+    if selector is None:
+        return screens[-1], None
+    if isinstance(selector, int) or (isinstance(selector, str) and selector.isdigit()):
+        return screens[int(selector)], None
+
+    wanted = str(selector).casefold()
+    outputs = xrandr_outputs()
+    for output in outputs:
+        identities = (
+            output["output"],
+            output["vendor"],
+            output["vendor_name"],
+            output["monitor_name"],
+        )
+        if not any(wanted in str(identity).casefold() for identity in identities if identity):
+            continue
+        for screen in screens:
+            geometry = (screen.x, screen.y, screen.width, screen.height)
+            expected = (output["x"], output["y"], output["width"], output["height"])
+            if geometry == expected:
+                return screen, output
+        raise RuntimeError(f"display {selector!r} found by xrandr, but not by pyglet: {output}")
+
+    connected = [
+        "/".join(str(value) for value in (o["output"], o["vendor"], o["vendor_name"], o["monitor_name"]) if value)
+        for o in outputs
+    ]
+    raise RuntimeError(f"display {selector!r} is not connected; found: {connected}")
 
 
 class Settings:
@@ -539,8 +644,15 @@ class Display:
         self.last_draw_t = time.perf_counter()
 
         screens = pyglet.display.get_display().get_screens()
-        screen = screens[-1 if cfg["screen"] is None else int(cfg["screen"])]
-        print(f"screens: {[(s.x, s.y, s.width, s.height) for s in screens]}; using {screen.x},{screen.y}", flush=True)
+        screen, output = select_screen(screens, cfg["screen"])
+        identity = ""
+        if output:
+            identity = f" ({output['output']}, {output['vendor_name'] or output['vendor']}, {output['monitor_name']})"
+        print(
+            f"screens: {[(s.x, s.y, s.width, s.height) for s in screens]}; "
+            f"using {screen.x},{screen.y}{identity}",
+            flush=True,
+        )
         self.window = pyglet.window.Window(fullscreen=True, screen=screen, caption="Transformirror", vsync=True)
         self.window.set_mouse_visible(False)
         self.window.push_handlers(on_draw=self.on_draw, on_key_press=self.on_key_press)
@@ -595,9 +707,21 @@ class Display:
         return fps, counts
 
     def image_rect(self, cfg):
-        """Where the square goes: (x, y, side). Centered, and never stretched."""
+        """Where the square goes: (x, y, side), never stretched."""
         width, height = self.window.width, self.window.height
-        side = min(width, height) if cfg["display"] == "fit" else self.size
+        if cfg["display"] == "fit":
+            side = min(width, height)
+        elif cfg["display"] == "native":
+            side = self.size
+        elif cfg["display"] == "fixed":
+            side = int(cfg["display_size"])
+        else:
+            raise ValueError(f"unknown display mode: {cfg['display']!r}")
+        if cfg["display_position"] == "top-left":
+            # pyglet/OpenGL uses a bottom-left origin.
+            return 0, height - side, side
+        if cfg["display_position"] != "center":
+            raise ValueError(f"unknown display_position: {cfg['display_position']!r}")
         return (width - side) // 2, (height - side) // 2, side
 
     def on_draw(self):

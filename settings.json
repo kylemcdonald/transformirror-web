@@ -6,7 +6,10 @@
     "mirror": true,
     "size": 1024,
     "prompt_cycle_time": 30,
-    "display": "native",
+    "display": "fixed",
+    "display_size": 576,
+    "screen": "IMAGENICS Co., Ltd.",
+    "display_position": "top-left",
     "show_status": false,
     "overlay": "overlay-tokyo-bay.png"
 }
