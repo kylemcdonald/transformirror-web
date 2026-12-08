@@ -10,7 +10,7 @@ on a black background. The overlay (made by make_overlay.py) covers the square: 
 18 px white frame, with the credits along the bottom. The frame covers the outer
 6 px of the image.
 
-The whole piece runs at camera_fps (15). The model takes 53 ms a frame at 960 on an
+The whole piece runs at camera_fps (15). The model takes 54 ms a frame at 960 on an
 RTX 4090, so at 15 it stylizes every camera frame, and the display keeps every frame
 on screen for four refreshes of the 60 Hz screen. That is smoother than running flat
 out and dropping whichever frames the model was too late for. Until the model is

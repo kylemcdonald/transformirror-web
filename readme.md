@@ -31,7 +31,7 @@ Stylizing at 960 and downsampling (`"size": 960, "output_size": 480`) keeps more
 The log prints all the rates every 10 seconds, and how many refreshes each frame was on screen for:
 
 ```
-capture 15.0 fps (live), model 15.0 fps at 53.0 ms, max 53.5 (running), display 15.0 fps (processed) on a 60 Hz screen, refreshes per frame {4: 150}
+capture 15.0 fps (live), model 15.0 fps at 54.2 ms, max 54.5 (running), display 15.0 fps (processed) on a 60 Hz screen, refreshes per frame {4: 150}
 ```
 
 It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, but more slowly (96 ms a frame at 1024x1024, too slow for 15).
