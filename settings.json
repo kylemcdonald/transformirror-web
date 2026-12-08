@@ -5,6 +5,17 @@
     "camera_fps": 30,
     "mirror": true,
     "size": 512,
+    "prompt_schedule": [
+        {
+            "start": "2026-12-08",
+            "end": "2026-12-25",
+            "prompts_file": "prompts-odaiba-santa.txt"
+        },
+        {
+            "start": "2026-12-26",
+            "prompts_file": "prompts-odaiba-sheep.txt"
+        }
+    ],
     "prompt_cycle_time": 30,
     "display": "fixed",
     "display_size": 576,

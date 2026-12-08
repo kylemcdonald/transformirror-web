@@ -1,6 +1,6 @@
 """Renders prompt files on photos of the site, as a page for review.
 
-Takes the center square of each photo, scales it to 1024x1024 and runs it through
+Takes the center square of each photo, scales it to 512x512 and runs it through
 the Stylizer with each line of each prompt file, with the settings the installation
 uses. Writes index.html and its images to one folder, and prints the page to a PDF
 with Chromium if it is installed.
@@ -8,7 +8,11 @@ with Chromium if it is installed.
   python prompt_sheet.py --out-dir data/sheet --pdf odaiba-prompts.pdf \\
       --prompts "Period 1: Christmas" prompts-odaiba-santa.txt \\
       --prompts "Period 2: New Year" prompts-odaiba-sheep.txt \\
+      --label prompts-odaiba-santa.txt 4 "modified: anime" \\
       photos/IMG_1058.JPG photos/IMG_1059.JPG
+
+--label FILE NUMBER TEXT marks prompt NUMBER (counting from 1) of a prompt file, for
+example to show which prompts changed since the last sheet.
 """
 
 import argparse
@@ -36,6 +40,7 @@ section { break-inside: avoid; margin-bottom: 14px; }
 section div { display: grid; grid-template-columns: repeat(%d, 1fr); gap: 3px; }
 img { display: block; width: 100%%; }
 p { margin: 0 0 4px; }
+.label { color: #c00; font-weight: bold; }
 .note { color: #555; margin-bottom: 10px; }
 """ % COLUMNS
 
@@ -74,7 +79,7 @@ def print_pdf(page, pdf):
 def print_link(path):
     url = os.environ.get("AGENT_FILES_URL")
     if url:
-        print(f"{url}/#{quote(str(path.absolute()))}", flush=True)
+        print(f"{url}/#{quote(str(path.resolve()))}", flush=True)
 
 
 def main():
@@ -84,11 +89,15 @@ def main():
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--pdf", help="name of the PDF to write in the output folder")
     parser.add_argument("--title", default="Transformirror prompts")
-    parser.add_argument("--size", type=int, default=1024)
+    parser.add_argument("--label", nargs=3, action="append", default=[], metavar=("FILE", "NUMBER", "TEXT"))
+    parser.add_argument("--size", type=int, default=512)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-compile", action="store_true", help="skip stable-fast")
     args = parser.parse_args()
 
+    labels = {}
+    for file, number, text in args.label:
+        labels[(Path(file).name, int(number))] = text
     args.out_dir.mkdir(parents=True, exist_ok=True)
     stylizer = Stylizer(size=args.size, seed=args.seed, compiled=not args.no_compile)
     frames = [load_square(path, args.size) for path in args.photos]
@@ -97,9 +106,11 @@ def main():
         save(args.out_dir / name, frame)
     note = (
         f"The center square of {len(frames)} photos of the site, scaled to {args.size}x{args.size}, then SDXL Turbo "
-        f"image-to-image with each prompt at the installation's settings. Every prompt is followed by its result "
-        f"for each photo, in this order:"
+        f"image-to-image with each prompt at the installation's settings. "
     )
+    if labels:
+        note += "Prompts marked in red have changed since the last version. "
+    note += "Every prompt is followed by its result for each photo, in this order:"
     parts = [f"<h1>{html.escape(args.title)}</h1>", f'<p class="note">{note}</p>', block(names, "Photos")]
 
     count = 0
@@ -110,9 +121,15 @@ def main():
             names = [f"{section}-{number:02}-{photo.stem}.jpg" for photo in args.photos]
             for name, frame in zip(names, frames):
                 save(args.out_dir / name, stylizer(frame, prompt))
-            parts.append(block(names, f"<b>{section}.{number}</b> {html.escape(prompt)}", heading if number == 1 else ""))
+            label = labels.pop((Path(path).name, number), None)
+            text = f"<b>{section}.{number}</b> "
+            if label:
+                text += f'<span class="label">[{html.escape(label)}]</span> '
+            parts.append(block(names, text + html.escape(prompt), heading if number == 1 else ""))
             count += len(names)
 
+    if labels:
+        raise SystemExit(f"labels for prompts that do not exist: {sorted(labels)}")
     title = html.escape(args.title)
     page = args.out_dir / "index.html"
     page.write_text(

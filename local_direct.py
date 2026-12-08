@@ -13,8 +13,8 @@ on screen for two refreshes of the 60 Hz screen. That is smoother than running f
 out and dropping whichever frames the model was too late for. Until the model is
 ready (about 15 s after start) the camera is shown as it is.
 
-Prompts come from prompts.txt, one per line, shown in order for prompt_cycle_time
-seconds each. If audio/NN.wav exists it is played when prompt NN (counting from 00)
+Prompts come from a text file, one per line, shown in order for prompt_cycle_time
+seconds each. The file can change by date (prompt_schedule in settings.json). If audio/NN.wav exists it is played when prompt NN (counting from 00)
 comes up. Settings come from settings.json. Both files are reloaded when they
 change, but the camera, size, model, screen, overlay, audio and prompt server
 settings are only read at startup.
@@ -30,6 +30,7 @@ and can switch on saving a camera frame to frames/ every few seconds.
 import argparse
 import collections
 import ctypes
+import datetime
 import io
 import json
 import os
@@ -78,6 +79,11 @@ DEFAULT_SETTINGS = {
     "mirror": True,
     "size": 512,
     "prompts_file": "prompts.txt",
+    # Prompt files by date, on this machine's clock: a list of {"start": "YYYY-MM-DD",
+    # "end": "YYYY-MM-DD", "prompts_file": ...}, both dates included and either one
+    # left out for no limit. The first entry that includes today is used, and
+    # prompts_file when none does.
+    "prompt_schedule": [],
     "prompt_cycle_time": 30,
     # Used only if the prompts file is missing or empty.
     "prompt": "A beautiful portrait",
@@ -211,6 +217,17 @@ def select_screen(screens, selector):
     raise RuntimeError(f"display {selector!r} is not connected; found: {connected}")
 
 
+def scheduled_prompts_file(values, today):
+    """The prompts file for today: the first prompt_schedule entry that includes it, or prompts_file."""
+    for entry in values.get("prompt_schedule") or []:
+        start, end = entry.get("start"), entry.get("end")
+        if (start is None or datetime.date.fromisoformat(start) <= today) and (
+            end is None or today <= datetime.date.fromisoformat(end)
+        ):
+            return str(entry["prompts_file"])
+    return str(values["prompts_file"])
+
+
 class Settings:
     """settings.json and the prompts file, reloaded when they change."""
 
@@ -241,15 +258,16 @@ class Settings:
         self.mtime = mtime
         try:
             data = json.loads(self.path.read_text())
+            scheduled_prompts_file({**DEFAULT_SETTINGS, **data}, datetime.date.today())
         except Exception as exc:
-            print(f"settings not reloaded ({exc})", flush=True)
+            print(f"settings not reloaded ({exc!r})", flush=True)
             return
         with self.lock:
             self.values = {**DEFAULT_SETTINGS, **data, **self.overrides}
         print(f"settings: {json.dumps(self.values, ensure_ascii=False)}", flush=True)
 
     def reload_prompts(self):
-        path = ROOT / str(self.get()["prompts_file"])
+        path = ROOT / scheduled_prompts_file(self.get(), datetime.date.today())
         try:
             mtime = path.stat().st_mtime
         except FileNotFoundError:
@@ -264,6 +282,10 @@ class Settings:
             return
         prompts = [line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         with self.lock:
+            if path != self.prompts_path:
+                # A different file, such as on the first day of a new period: start at its first prompt.
+                self.prompt_index = 0
+                self.prompt_started = time.monotonic()
             self.prompts = prompts
             self.prompts_path = path
             self.prompts_mtime = mtime
