@@ -7,5 +7,6 @@
     "size": 1024,
     "prompt_cycle_time": 30,
     "display": "native",
-    "show_status": false
+    "show_status": false,
+    "overlay": "overlay-tokyo-bay.png"
 }

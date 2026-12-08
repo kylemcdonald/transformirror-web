@@ -43,7 +43,21 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pyglet
-from pyglet.gl import GL_LINEAR, GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, glBindTexture, glClearColor, glTexParameteri
+from pyglet.gl import (
+    GL_BLEND,
+    GL_LINEAR,
+    GL_ONE_MINUS_SRC_ALPHA,
+    GL_SRC_ALPHA,
+    GL_TEXTURE_2D,
+    GL_TEXTURE_MAG_FILTER,
+    GL_TEXTURE_MIN_FILTER,
+    glBindTexture,
+    glBlendFunc,
+    glClearColor,
+    glDisable,
+    glEnable,
+    glTexParameteri,
+)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -72,7 +86,7 @@ DEFAULT_SETTINGS = {
     "display": "native",  # "native": one image pixel per screen pixel. "fit": scaled to the screen.
     "screen": None,  # index of the screen to use. None is the last one.
     "background": [0, 0, 0],
-    "overlay": None,  # a PNG drawn over the image, such as overlay.png
+    "overlay": None,  # a PNG drawn over the image and scaled to it, such as overlay-tokyo-bay.png
     "audio": True,
     "show_status": False,
     "prompt_server_port": 5000,  # None to disable
@@ -599,7 +613,12 @@ class Display:
         if self.showing is not None:
             self.texture.blit(x, y, width=side, height=side)
         if self.overlay is not None:
+            # Texture.blit does not blend, so without this the overlay's transparent
+            # middle would cover the image.
+            glEnable(GL_BLEND)
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
             self.overlay.blit(x, y, width=side, height=side)
+            glDisable(GL_BLEND)
         if self.show_status:
             prompt, index, count = self.settings.current_prompt()
             self.label.text = (
