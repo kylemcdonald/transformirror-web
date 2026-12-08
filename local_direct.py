@@ -8,7 +8,7 @@ LED wall is 504x504), on a black background. The overlay (made by make_overlay.p
 covers the square: an 18 px white frame, with the credits along the bottom. The
 frame covers the outer 6 px of the image.
 
-The whole piece runs at camera_fps (30). The model takes 20 ms a frame at 512 on an
+The whole piece runs at camera_fps (30). The model takes 19 ms a frame at 480 on an
 RTX 4090, so at 30 it stylizes every camera frame, and the display keeps every frame
 on screen for two refreshes of the 60 Hz screen. That is smoother than running flat
 out and dropping whichever frames the model was too late for. Until the model is

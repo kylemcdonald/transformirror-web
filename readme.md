@@ -17,10 +17,20 @@ The `odaiba` branch runs the installation on a single machine with an RTX 4090, 
 * `prompts-odaiba-santa.txt` (Christmas) and `prompts-odaiba-sheep.txt` (New Year 2027, the Year of the Sheep) are the prompts for the two periods. `prompt_schedule` in `settings.json` picks one by date, on the machine's clock: Santa until December 25, the sheep from December 26. On a day that no entry covers, `prompts_file` (`prompts.txt`) is used.
 * `python prompt_sheet.py` renders prompt files on photos of the site and prints the results to a PDF for review. Its docstring has an example.
 
-The model takes 20 ms a frame at 512x512 on the 4090 (52 frames a second on its own). The piece is locked to 30 (`camera_fps`), which divides the 60 Hz screen evenly: the camera runs at 30 (the Brio does 30 at 4K), the model stylizes every frame, and the display keeps each frame on screen for two refreshes. The log prints all the rates every 10 seconds, and how many refreshes each frame was on screen for:
+The model takes 18 ms a frame at 480x480 on the 4090 (54 frames a second on its own). The piece is locked to 30 (`camera_fps`), which divides the 60 Hz screen evenly: the camera runs at 30 (the Brio does 30 at 4K), the model stylizes every frame, and the display keeps each frame on screen for two refreshes.
+
+`"steps": 2, "strength": 0.7` is one UNet pass per frame (the last `int(steps * strength)` timesteps of a `steps`-step schedule are run). More passes, from the same starting timestep, cost about 15 ms each at 480x480 (`benchmark.py`, model alone):
+
+| settings | UNet passes | ms per frame | frames a second | locked rate that fits |
+|---|---|---|---|---|
+| `"steps": 2, "strength": 0.7` | 1 | 18.4 | 54 | 30 |
+| `"steps": 4, "strength": 0.5` | 2 | 33.7 | 30 | 20 (30 needs 33.3 ms) |
+| `"steps": 6, "strength": 0.5` | 3 | 48.9 | 20 | 15 (20 is too tight) |
+
+The log prints all the rates every 10 seconds, and how many refreshes each frame was on screen for:
 
 ```
-capture 30.0 fps (live), model 30.0 fps at 20.1 ms, max 20.4 (running), display 30.0 fps (processed) on a 60 Hz screen, refreshes per frame {2: 300}
+capture 30.0 fps (live), model 30.0 fps at 19.1 ms, max 19.6 (running), display 30.1 fps (processed) on a 60 Hz screen, refreshes per frame {2: 301}
 ```
 
 It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, but more slowly (96 ms a frame at 1024x1024, too slow for 15).
