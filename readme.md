@@ -23,7 +23,7 @@ The model takes 20 ms a frame at 512x512 on the 4090 (52 frames a second on its 
 capture 30.0 fps (live), model 30.0 fps at 20.1 ms, max 20.4 (running), display 30.0 fps (processed) on a 60 Hz screen, refreshes per frame {2: 300}
 ```
 
-It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, at 96 ms a frame, which is too slow for 30.
+It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, but more slowly (96 ms a frame at 1024x1024, too slow for 15).
 
 ### Starting and stopping
 
