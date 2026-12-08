@@ -8,12 +8,12 @@ The `odaiba` branch runs the installation on a single machine with an RTX 4090, 
 ./run-local.sh
 ```
 
-`local_direct.py` captures the Brio at 3840x2160, takes the centered 2160x2160 square, scales it to 512x512, runs SDXL Turbo image-to-image at 512x512 and draws the result pixel for pixel inside a 576x576 square at the top left of the IMAGENICS display, on black. Nothing is stretched. `overlay-tokyo-bay.png` covers the square: a 32 px white frame with the credits in Pixel Operator 16 px along the bottom, made by `python make_overlay.py`. Its docstring lists the keys and what else it does.
+`local_direct.py` captures the Brio at 3840x2160, takes the centered 2160x2160 square, scales it to 480x480, runs SDXL Turbo image-to-image at 480x480 and draws the result pixel for pixel in the middle of a 504x504 square at the top left of the IMAGENICS display, on black. The LED wall is 504x504 (about 6 mm pitch, 3x3 m). Nothing is stretched. `overlay-tokyo-bay.png` covers the square: an 18 px white frame with the credits in Pixel Operator 16 px along the bottom, made by `python make_overlay.py`. The frame covers the outer 6 px of the image. Its docstring lists the keys and what else it does.
 
-* `settings.json` holds the settings. `local_direct.py` lists all of them with their defaults. `"screen": "IMAGENICS Co., Ltd."` selects the display by EDID, `"display_position": "top-left"` anchors the square at its top-left, and `"display": "fixed"` with `"display_size": 576` draws it at 576x576, and `"border": 32` puts the image that far in from each edge. `"show_status": true` (or the S key) shows the frame rates on screen.
+* `settings.json` holds the settings. `local_direct.py` lists all of them with their defaults. `"screen": "IMAGENICS Co., Ltd."` selects the display by EDID, `"display_position": "top-left"` anchors the square at its top-left, and `"display": "fixed"` with `"display_size": 504` draws it at 504x504, and `"border": 12` puts the image that far in from each edge. `"show_status": true` (or the S key) shows the frame rates on screen.
 * A prompt file holds one prompt per line. Each is shown for `prompt_cycle_time` seconds. If `audio/00.wav`, `audio/01.wav` and so on exist, each is played when its prompt comes up.
 * `kill -USR1 <pid>` saves the current camera frame and its result to `stills/`.
-* `python benchmark.py` times the model alone. Stop the mirror first.
+* `python benchmark.py` times the model alone. Stop the mirror first. `python calibration.py` shows a pattern for checking what the LED wall shows, also with the mirror stopped.
 * `prompts-odaiba-santa.txt` (Christmas) and `prompts-odaiba-sheep.txt` (New Year 2027, the Year of the Sheep) are the prompts for the two periods. `prompt_schedule` in `settings.json` picks one by date, on the machine's clock: Santa until December 25, the sheep from December 26. On a day that no entry covers, `prompts_file` (`prompts.txt`) is used.
 * `python prompt_sheet.py` renders prompt files on photos of the site and prints the results to a PDF for review. Its docstring has an example.
 

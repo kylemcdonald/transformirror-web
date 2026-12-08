@@ -4,7 +4,7 @@
     "capture_height": 2160,
     "camera_fps": 30,
     "mirror": true,
-    "size": 512,
+    "size": 480,
     "prompt_schedule": [
         {
             "start": "2026-12-08",
@@ -18,8 +18,8 @@
     ],
     "prompt_cycle_time": 30,
     "display": "fixed",
-    "display_size": 576,
-    "border": 32,
+    "display_size": 504,
+    "border": 12,
     "screen": "IMAGENICS Co., Ltd.",
     "display_position": "top-left",
     "show_status": false,

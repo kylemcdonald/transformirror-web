@@ -1,9 +1,12 @@
 """SDXL Turbo img2img for one square frame at a time, as fast as it will go.
 
-With 2 steps at strength 0.7 the diffusers img2img pipeline runs a single UNet step
-from the second timestep. So this skips the pipeline and calls the VAE encoder, the
-UNet and the VAE decoder directly, and keeps the image on the GPU in between. The
-noise is the same for every frame, which keeps a still scene still.
+steps and strength mean what they do in the diffusers img2img pipeline: the schedule
+has steps timesteps, and the last int(steps * strength) of them are run. So 2 steps
+at strength 0.7 is one UNet pass, from the second timestep, and 4 steps at strength
+0.5 is two passes from the same point. Like the pipeline, it samples with Euler
+ancestral, but it skips the pipeline and calls the VAE encoder, the UNet and the VAE
+decoder directly, and keeps the image on the GPU in between. The noise is the same
+for every frame, which keeps a still scene still.
 
 Prompts go through Compel, so its weighting syntax works, and so does
 ("first prompt", "second prompt").blend(0.5, 0.5).
@@ -47,11 +50,11 @@ class Stylizer:
 
         strength = min(max(1 / steps, strength), 1)
         start = steps - min(int(steps * strength), steps)
-        if start != steps - 1:
-            raise ValueError("only a single denoising step is supported: use 2 steps with strength 0.5 to 0.99")
+        if start >= steps:
+            raise ValueError(f"{steps} steps at strength {strength} runs no UNet passes")
         pipe.scheduler.set_timesteps(steps, device=self.device)
-        self.timestep = pipe.scheduler.timesteps[start]
-        self.sigma = float(pipe.scheduler.sigmas[start])
+        self.timesteps = pipe.scheduler.timesteps[start:]
+        self.sigmas = [float(sigma) for sigma in pipe.scheduler.sigmas[start:]]  # one more, ending at 0
 
         self.compel = Compel(
             tokenizer=[pipe.tokenizer, pipe.tokenizer_2],
@@ -67,7 +70,11 @@ class Stylizer:
 
         latent = size // LATENT_SCALE
         generator = torch.Generator(device=self.device).manual_seed(seed)
-        self.noise = torch.randn((1, 4, latent, latent), generator=generator, device=self.device, dtype=torch.float16)
+        shape = (1, 4, latent, latent)
+        # The noise added at the start, then the noise added after each pass but the last.
+        self.noise = [
+            torch.randn(shape, generator=generator, device=self.device, dtype=torch.float16) for _ in self.timesteps
+        ]
         self.time_ids = torch.tensor([[size, size, 0, 0, size, size]], device=self.device, dtype=torch.float16)
 
     def compile(self, pipe):
@@ -121,16 +128,30 @@ class Stylizer:
     def decode(self, latents):
         return (self.vae.decode(latents / self.vae.config.scaling_factor).sample / 2 + 0.5).clamp(0, 1)
 
+    @property
+    def passes(self):
+        """UNet passes per frame."""
+        return len(self.timesteps)
+
     def denoise(self, latents):
-        noisy = latents + self.sigma * self.noise
-        predicted = self.unet(
-            noisy / (self.sigma**2 + 1) ** 0.5,
-            self.timestep,
-            encoder_hidden_states=self.embeds,
-            added_cond_kwargs={"text_embeds": self.pooled, "time_ids": self.time_ids},
-            return_dict=False,
-        )[0]
-        return noisy - self.sigma * predicted
+        sample = latents + self.sigmas[0] * self.noise[0]
+        for index, timestep in enumerate(self.timesteps):
+            sigma, next_sigma = self.sigmas[index], self.sigmas[index + 1]
+            predicted = self.unet(
+                sample / (sigma**2 + 1) ** 0.5,
+                timestep,
+                encoder_hidden_states=self.embeds,
+                added_cond_kwargs={"text_embeds": self.pooled, "time_ids": self.time_ids},
+                return_dict=False,
+            )[0]
+            denoised = sample - sigma * predicted
+            if next_sigma == 0:
+                return denoised
+            # Euler ancestral: step down along the prediction, then add noise back up to next_sigma.
+            up = (next_sigma**2 * (sigma**2 - next_sigma**2) / sigma**2) ** 0.5
+            down = (next_sigma**2 - up**2) ** 0.5
+            sample = denoised + down * predicted + up * self.noise[index + 1]
+        return sample
 
     def __call__(self, frame, prompt):
         """frame: size x size x 3 RGB uint8. Returns the same shape and type."""

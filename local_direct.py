@@ -1,11 +1,12 @@
 """Transformirror on one machine: webcam -> SDXL Turbo img2img -> fullscreen.
 
 The camera (a Logitech Brio 4K) is captured with ffmpeg, which takes the centered
-square of the picture and scales it to size x size (512). Each frame is stylized
+square of the picture and scales it to size x size (480). Each frame is stylized
 at that size with the current prompt (see stylizer.py) and drawn pixel for pixel
-32 px in from the edges of a 576x576 square at the top left of the IMAGENICS
-screen, on a black background. The overlay (made by make_overlay.py) covers the
-square: a white frame in the 32 px border, with the credits along the bottom.
+in the middle of a 504x504 square at the top left of the IMAGENICS screen (the
+LED wall is 504x504), on a black background. The overlay (made by make_overlay.py)
+covers the square: an 18 px white frame, with the credits along the bottom. The
+frame covers the outer 6 px of the image.
 
 The whole piece runs at camera_fps (30). The model takes 20 ms a frame at 512 on an
 RTX 4090, so at 30 it stylizes every camera frame, and the display keeps every frame
@@ -77,7 +78,7 @@ DEFAULT_SETTINGS = {
     # rate in dim light unless exposure_dynamic_framerate is off.
     "camera_controls": {"exposure_dynamic_framerate": 0},
     "mirror": True,
-    "size": 512,
+    "size": 480,
     "prompts_file": "prompts.txt",
     # Prompt files by date, on this machine's clock: a list of {"start": "YYYY-MM-DD",
     # "end": "YYYY-MM-DD", "prompts_file": ...}, both dates included and either one
@@ -94,9 +95,11 @@ DEFAULT_SETTINGS = {
     # The square that is drawn: "native" is size plus the border on each side, pixel
     # for pixel. "fit" is the height of the screen. "fixed" is display_size.
     "display": "fixed",
-    "display_size": 576,
-    # The image is drawn this far in from each edge of the square, inside the overlay's frame.
-    "border": 32,
+    "display_size": 504,
+    # The image is drawn this far in from each edge of the square. The overlay's
+    # frame can be wider and cover the image's edges: a 480 image in a 504 square
+    # is 12 px in, and the 18 px frame covers its outer 6 px.
+    "border": 12,
     # A screen index or an xrandr output/vendor/display name. The EDID vendor IMG
     # is exposed as IMAGENICS Co., Ltd., so this remains stable if the HDMI port changes.
     "screen": "IMAGENICS Co., Ltd.",

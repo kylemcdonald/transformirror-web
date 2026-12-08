@@ -7,10 +7,11 @@ which part of the picture the LED wall shows, and whether it is scaled.
 
 Stop the mirror first (systemctl stop transformirror). The pattern goes on the
 screen named by "screen" in settings.json, with its origin at the top left, like
-the mirror's 576x576 square:
+the mirror's square (display_size, 504x504):
 
-* The square is 9x9 coloured blocks of 64 px, named like a chessboard: columns A to I
-  from the left, rows 1 to 9 from the top. Each block is split into four 32 px
+* The square is coloured blocks of 64 px, named like a chessboard: columns A, B, ...
+  from the left, rows 1, 2, ... from the top (A to H and 1 to 8 for 504, the last
+  ones cut short by the edge of the square). Each block is split into four 32 px
   squares of two shades. Outside the square the blocks are grey and the names go
   on (J, K, ... and 10, 11, ...), so if the wall shows more than the square, it is
   plain to see how much more.
@@ -18,7 +19,7 @@ the mirror's 576x576 square:
   edge in: white, red, orange, yellow, green, cyan, blue, black. Where the wall cuts
   an edge off, the first band that can be seen says how many pixels are missing:
   no white is 4 or more, no red 8 or more, and so on.
-* Block E5, in the middle, has 1 px stripes (vertical at the top left, horizontal at
+* The block in the middle (E5 for 504) has 1 px stripes (vertical at the top left, horizontal at
   the top right), a 1 px checkerboard (bottom left) and 2 px stripes (bottom right).
   Shown one pixel to one LED they are crisp; if the picture is scaled they blur or
   make moire patterns.
@@ -57,24 +58,27 @@ def make_pattern(width, height, square, font_path):
     draw.fontmode = "1"
     font = ImageFont.truetype(str(font_path), 32)
     columns, rows = -(-width // BLOCK), -(-height // BLOCK)
-    square_columns = square // BLOCK
+    square_columns = -(-square // BLOCK)
     half = BLOCK // 2
 
     for row in range(rows):
         for column in range(columns):
             x, y = column * BLOCK, row * BLOCK
-            if x < square and y < square:
-                hue = column / square_columns
-                saturation = 0.75 if row % 2 == 0 else 0.45
-                shades = rgb(*colorsys.hsv_to_rgb(hue, saturation, 0.9)), rgb(*colorsys.hsv_to_rgb(hue, saturation, 0.6))
-            else:
-                shades = (90, 90, 90), (60, 60, 60)
+            grey = (90, 90, 90), (60, 60, 60)
+            hue = column / square_columns
+            saturation = 0.75 if row % 2 == 0 else 0.45
+            colour = rgb(*colorsys.hsv_to_rgb(hue, saturation, 0.9)), rgb(*colorsys.hsv_to_rgb(hue, saturation, 0.6))
             for sub_y in (0, 1):
                 for sub_x in (0, 1):
                     left, top = x + sub_x * half, y + sub_y * half
-                    draw.rectangle((left, top, left + half - 1, top + half - 1), fill=shades[(sub_x + sub_y) % 2])
+                    right, bottom = left + half - 1, top + half - 1
+                    shade = (sub_x + sub_y) % 2
+                    draw.rectangle((left, top, right, bottom), fill=grey[shade])
+                    # Colour only inside the square, so that anything outside it is grey.
+                    if left < square and top < square:
+                        draw.rectangle((left, top, min(right, square - 1), min(bottom, square - 1)), fill=colour[shade])
 
-    # Block E5: lines one and two pixels wide, to show scaling.
+    # The middle block: lines one and two pixels wide, to show scaling.
     x0 = y0 = (square_columns // 2) * BLOCK
     for i in range(half):
         draw.line((x0 + i, y0, x0 + i, y0 + half - 1), fill=(255, 255, 255) if i % 2 == 0 else (0, 0, 0))

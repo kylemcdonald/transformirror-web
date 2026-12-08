@@ -1,6 +1,6 @@
 """Makes the overlay: a white border around the image with the credits in the bottom border.
 
-  python make_overlay.py    # writes overlay-tokyo-bay.png, 576x576 with a 32 px border
+  python make_overlay.py    # writes overlay-tokyo-bay.png, 504x504 with an 18 px border
 
 The middle is transparent, so the image shows through. The text is Pixel Operator
 (fonts/, CC0) at 16 px, drawn without smoothing, so every pixel is either black or
@@ -37,8 +37,8 @@ def make_overlay(size, border, text, font_path, font_size):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--size", type=int, default=576)
-    parser.add_argument("--border", type=int, default=32)
+    parser.add_argument("--size", type=int, default=504)
+    parser.add_argument("--border", type=int, default=18)
     parser.add_argument("--text", default=TEXT)
     parser.add_argument("--font", default=str(ROOT / "fonts" / "PixelOperator.ttf"))
     parser.add_argument("--font-size", type=int, default=16)

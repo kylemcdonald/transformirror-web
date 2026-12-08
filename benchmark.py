@@ -1,6 +1,7 @@
 """Times the Stylizer on this machine, without a camera or a display.
 
-  python benchmark.py                      # compiled, 1024x1024
+  python benchmark.py                      # compiled, 480x480, one UNet pass
+  python benchmark.py --steps 4 --strength 0.5    # two passes from the same timestep
   python benchmark.py --no-compile
   python benchmark.py --image frames/sample.jpg --out result.jpg
 
@@ -42,7 +43,9 @@ def timed(function, runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--size", type=int, default=1024)
+    parser.add_argument("--size", type=int, default=480)
+    parser.add_argument("--steps", type=int, default=2, help="as in settings.json")
+    parser.add_argument("--strength", type=float, default=0.7, help="as in settings.json")
     parser.add_argument("--runs", type=int, default=100)
     parser.add_argument("--no-compile", action="store_true")
     parser.add_argument("--image", help="input image, center-cropped to a square")
@@ -51,8 +54,9 @@ def main():
     args = parser.parse_args()
 
     started = time.perf_counter()
-    stylizer = Stylizer(size=args.size, compiled=not args.no_compile)
+    stylizer = Stylizer(size=args.size, steps=args.steps, strength=args.strength, compiled=not args.no_compile)
     print(f"loaded in {time.perf_counter() - started:.1f} s, compiled: {stylizer.compiled}", flush=True)
+    print(f"{args.size}x{args.size}, {args.steps} steps at strength {args.strength}: {stylizer.passes} UNet passes, timesteps {stylizer.timesteps.tolist()}", flush=True)
     frame = load_image(args.image, args.size)
     started = time.perf_counter()
     stylizer(frame, args.prompt)
@@ -68,7 +72,7 @@ def main():
         latents, encode_ms, _ = timed(lambda: stylizer.encode(pixels), args.runs)
         denoised, unet_ms, _ = timed(lambda: stylizer.denoise(latents), args.runs)
         _, decode_ms, _ = timed(lambda: stylizer.decode(denoised), args.runs)
-    print(f"encode {encode_ms:.1f} ms, unet {unet_ms:.1f} ms, decode {decode_ms:.1f} ms")
+    print(f"encode {encode_ms:.1f} ms, unet {unet_ms:.1f} ms ({stylizer.passes} passes), decode {decode_ms:.1f} ms")
     print(f"GPU memory: {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
 
     if args.out:
