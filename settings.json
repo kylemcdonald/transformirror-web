@@ -2,9 +2,12 @@
     "camera_device": "/dev/video0",
     "capture_width": 3840,
     "capture_height": 2160,
-    "camera_fps": 30,
+    "camera_fps": 15,
     "mirror": true,
-    "size": 480,
+    "size": 960,
+    "output_size": 480,
+    "strength": 0.5,
+    "steps": 2,
     "prompt_schedule": [
         {
             "start": "2026-12-08",

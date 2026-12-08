@@ -1,8 +1,8 @@
 """Renders prompt files on photos of the site, as a page for review.
 
-Takes the center square of each photo, scales it to 512x512 and runs it through
+Takes the center square of each photo, scales it to 960x960 and runs it through
 the Stylizer with each line of each prompt file, with the settings the installation
-uses. Writes index.html and its images to one folder, and prints the page to a PDF
+uses, so the results are 480x480. The photos should be at least 960 px square. Writes index.html and its images to one folder, and prints the page to a PDF
 with Chromium if it is installed.
 
   python prompt_sheet.py --out-dir data/sheet --pdf odaiba-prompts.pdf \\
@@ -90,7 +90,8 @@ def main():
     parser.add_argument("--pdf", help="name of the PDF to write in the output folder")
     parser.add_argument("--title", default="Transformirror prompts")
     parser.add_argument("--label", nargs=3, action="append", default=[], metavar=("FILE", "NUMBER", "TEXT"))
-    parser.add_argument("--size", type=int, default=512)
+    parser.add_argument("--size", type=int, default=960, help="the model's size")
+    parser.add_argument("--output-size", type=int, default=480, help="what its results are downsampled to")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-compile", action="store_true", help="skip stable-fast")
     args = parser.parse_args()
@@ -99,14 +100,15 @@ def main():
     for file, number, text in args.label:
         labels[(Path(file).name, int(number))] = text
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    stylizer = Stylizer(size=args.size, seed=args.seed, compiled=not args.no_compile)
+    stylizer = Stylizer(size=args.size, output_size=args.output_size, seed=args.seed, compiled=not args.no_compile)
     frames = [load_square(path, args.size) for path in args.photos]
     names = [f"input-{path.stem}.jpg" for path in args.photos]
-    for name, frame in zip(names, frames):
-        save(args.out_dir / name, frame)
+    for name, path in zip(names, args.photos):
+        save(args.out_dir / name, load_square(path, stylizer.output_size))
     note = (
         f"The center square of {len(frames)} photos of the site, scaled to {args.size}x{args.size}, then SDXL Turbo "
-        f"image-to-image with each prompt at the installation's settings. "
+        f"image-to-image with each prompt at the installation's settings, downsampled to "
+        f"{stylizer.output_size}x{stylizer.output_size}. "
     )
     if labels:
         note += "Prompts marked in red have changed since the last version. "

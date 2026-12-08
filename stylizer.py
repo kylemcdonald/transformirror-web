@@ -8,6 +8,10 @@ ancestral, but it skips the pipeline and calls the VAE encoder, the UNet and the
 decoder directly, and keeps the image on the GPU in between. The noise is the same
 for every frame, which keeps a still scene still.
 
+With output_size smaller than size, the result is area-downsampled on the GPU: the
+model works at 960, say, and the frame that comes back is 480. That keeps more of the
+camera picture's layout and comes out sharper than working at 480.
+
 Prompts go through Compel, so its weighting syntax works, and so does
 ("first prompt", "second prompt").blend(0.5, 0.5).
 """
@@ -27,10 +31,13 @@ BLEND_PATTERN = re.compile(r'\("(.*?)"\s*,\s*"(.*?)"\)\.blend\((.*?),(.*?)\)')
 
 
 class Stylizer:
-    def __init__(self, size=1024, seed=0, steps=2, strength=0.7, compiled=True, local_files_only=True, device="cuda"):
+    def __init__(
+        self, size=960, output_size=None, seed=0, steps=2, strength=0.5, compiled=True, local_files_only=True, device="cuda"
+    ):
         if size % LATENT_SCALE:
             raise ValueError("size must be a multiple of 8")
         self.size = size
+        self.output_size = output_size or size
         self.device = torch.device(device)
         pipe = AutoPipelineForImage2Image.from_pretrained(
             "stabilityai/sdxl-turbo", torch_dtype=torch.float16, variant="fp16", local_files_only=local_files_only
@@ -154,7 +161,7 @@ class Stylizer:
         return sample
 
     def __call__(self, frame, prompt):
-        """frame: size x size x 3 RGB uint8. Returns the same shape and type."""
+        """frame: size x size x 3 RGB uint8. Returns output_size x output_size x 3 RGB uint8."""
         if frame.shape != (self.size, self.size, 3):
             raise ValueError(f"expected a {self.size}x{self.size} RGB frame, got {frame.shape}")
         with torch.inference_mode():
@@ -163,6 +170,8 @@ class Stylizer:
             pixels = pixels.permute(2, 0, 1)[None].to(torch.float16).div_(255)
             pixels = pixels.contiguous(memory_format=torch.channels_last)
             pixels = self.decode(self.denoise(self.encode(pixels)))
+            if self.output_size != self.size:
+                pixels = torch.nn.functional.interpolate(pixels, size=(self.output_size,) * 2, mode="area")
             return pixels[0].mul_(255).round_().byte().permute(1, 2, 0).contiguous().cpu().numpy()
 
     def warmup(self, runs=4):

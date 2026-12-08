@@ -1,24 +1,27 @@
 """Transformirror on one machine: webcam -> SDXL Turbo img2img -> fullscreen.
 
 The camera (a Logitech Brio 4K) is captured with ffmpeg, which takes the centered
-square of the picture and scales it to size x size (480). Each frame is stylized
-at that size with the current prompt (see stylizer.py) and drawn pixel for pixel
-in the middle of a 504x504 square at the top left of the IMAGENICS screen (the
-LED wall is 504x504), on a black background. The overlay (made by make_overlay.py)
-covers the square: an 18 px white frame, with the credits along the bottom. The
-frame covers the outer 6 px of the image.
+square of the picture and scales it to size x size (960). Each frame is stylized at
+that size with the current prompt (see stylizer.py) and area-downsampled to
+output_size (480), which keeps more of the camera picture and comes out sharper
+than stylizing at 480. The result is drawn pixel for pixel in the middle of a
+504x504 square at the top left of the IMAGENICS screen (the LED wall is 504x504),
+on a black background. The overlay (made by make_overlay.py) covers the square: an
+18 px white frame, with the credits along the bottom. The frame covers the outer
+6 px of the image.
 
-The whole piece runs at camera_fps (30). The model takes 19 ms a frame at 480 on an
-RTX 4090, so at 30 it stylizes every camera frame, and the display keeps every frame
-on screen for two refreshes of the 60 Hz screen. That is smoother than running flat
+The whole piece runs at camera_fps (15). The model takes 53 ms a frame at 960 on an
+RTX 4090, so at 15 it stylizes every camera frame, and the display keeps every frame
+on screen for four refreshes of the 60 Hz screen. That is smoother than running flat
 out and dropping whichever frames the model was too late for. Until the model is
 ready (about 15 s after start) the camera is shown as it is.
 
 Prompts come from a text file, one per line, shown in order for prompt_cycle_time
-seconds each. The file can change by date (prompt_schedule in settings.json). If audio/NN.wav exists it is played when prompt NN (counting from 00)
-comes up. Settings come from settings.json. Both files are reloaded when they
-change, but the camera, size, model, screen, overlay, audio and prompt server
-settings are only read at startup.
+seconds each. The file can change by date (prompt_schedule in settings.json). If
+audio/NN.wav exists it is played when prompt NN (counting from 00) comes up.
+Settings come from settings.json. Both files are reloaded when they change, but the
+camera, size, model, screen, overlay, audio and prompt server settings are only read
+at startup.
 
 Keys: Esc quits, R toggles raw/processed, S toggles the status text.
 
@@ -73,12 +76,16 @@ DEFAULT_SETTINGS = {
     "capture_height": 2160,
     # The frame rate of the camera, and so of the model and the display. It has to
     # be one the camera offers at this size, and one the model can keep up with.
-    "camera_fps": 30,
+    "camera_fps": 15,
     # Set with v4l2-ctl each time the camera is opened. A Brio lowers its frame
     # rate in dim light unless exposure_dynamic_framerate is off.
     "camera_controls": {"exposure_dynamic_framerate": 0},
     "mirror": True,
-    "size": 480,
+    # The camera's square is scaled to size, and the model works at that size. Its
+    # result is area-downsampled to output_size (None for the same), which is drawn
+    # pixel for pixel.
+    "size": 960,
+    "output_size": 480,
     "prompts_file": "prompts.txt",
     # Prompt files by date, on this machine's clock: a list of {"start": "YYYY-MM-DD",
     # "end": "YYYY-MM-DD", "prompts_file": ...}, both dates included and either one
@@ -88,7 +95,10 @@ DEFAULT_SETTINGS = {
     "prompt_cycle_time": 30,
     # Used only if the prompts file is missing or empty.
     "prompt": "A beautiful portrait",
-    "strength": 0.7,
+    # As in the diffusers img2img pipeline: the last int(steps * strength) timesteps
+    # of a steps-step schedule are run, so 2 steps at 0.5 is one UNet pass from
+    # timestep 499 (and so is 0.7).
+    "strength": 0.5,
     "steps": 2,
     "seed": 0,
     "compile_model": True,
@@ -218,6 +228,11 @@ def select_screen(screens, selector):
         for o in outputs
     ]
     raise RuntimeError(f"display {selector!r} is not connected; found: {connected}")
+
+
+def output_size(cfg):
+    """The size of the model's result, and of the image on screen."""
+    return int(cfg.get("output_size") or cfg["size"])
 
 
 def scheduled_prompts_file(values, today):
@@ -487,6 +502,7 @@ class Inference(threading.Thread):
         started = time.perf_counter()
         stylizer = Stylizer(
             size=int(cfg["size"]),
+            output_size=output_size(cfg),
             seed=int(cfg["seed"]),
             steps=int(cfg["steps"]),
             strength=float(cfg["strength"]),
@@ -657,7 +673,7 @@ class Display:
         self.inference = inference
         self.settings = settings
         cfg = settings.get()
-        self.size = int(cfg["size"])
+        self.size = output_size(cfg)  # of the image on screen
         self.show_raw = False
         self.show_status = bool(cfg["show_status"])
         self.showing = None  # "raw" or "processed"
@@ -720,6 +736,9 @@ class Display:
             if now - self.shown_t < self.frame_period - 0.5 * self.refresh_period:
                 return
             self.refreshes[self.shown_draws] += 1
+        if frame.shape[0] != self.size:
+            # The camera picture, before the model is ready or with R, is at the model's size.
+            frame = cv2.resize(frame, (self.size, self.size), interpolation=cv2.INTER_AREA)
         image = pyglet.image.ImageData(self.size, self.size, "RGB", frame.tobytes(), pitch=-self.size * 3)
         self.texture.blit_into(image, 0, 0, 0)
         self.shown_id = (showing, frame_id)

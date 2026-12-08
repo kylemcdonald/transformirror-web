@@ -8,7 +8,7 @@ The `odaiba` branch runs the installation on a single machine with an RTX 4090, 
 ./run-local.sh
 ```
 
-`local_direct.py` captures the Brio at 3840x2160, takes the centered 2160x2160 square, scales it to 480x480, runs SDXL Turbo image-to-image at 480x480 and draws the result pixel for pixel in the middle of a 504x504 square at the top left of the IMAGENICS display, on black. The LED wall is 504x504 (about 6 mm pitch, 3x3 m). Nothing is stretched. `overlay-tokyo-bay.png` covers the square: an 18 px white frame with the credits in Pixel Operator 16 px along the bottom, made by `python make_overlay.py`. The frame covers the outer 6 px of the image. Its docstring lists the keys and what else it does.
+`local_direct.py` captures the Brio at 3840x2160, takes the centered 2160x2160 square, scales it to 960x960, runs SDXL Turbo image-to-image at 960x960, area-downsamples the result to 480x480 on the GPU and draws it pixel for pixel in the middle of a 504x504 square at the top left of the IMAGENICS display, on black. The LED wall is 504x504 (about 6 mm pitch, 3x3 m). Nothing is stretched. `overlay-tokyo-bay.png` covers the square: an 18 px white frame with the credits in Pixel Operator 16 px along the bottom, made by `python make_overlay.py`. The frame covers the outer 6 px of the image. Its docstring lists the keys and what else it does.
 
 * `settings.json` holds the settings. `local_direct.py` lists all of them with their defaults. `"screen": "IMAGENICS Co., Ltd."` selects the display by EDID, `"display_position": "top-left"` anchors the square at its top-left, and `"display": "fixed"` with `"display_size": 504` draws it at 504x504, and `"border": 12` puts the image that far in from each edge. `"show_status": true` (or the S key) shows the frame rates on screen.
 * A prompt file holds one prompt per line. Each is shown for `prompt_cycle_time` seconds. If `audio/00.wav`, `audio/01.wav` and so on exist, each is played when its prompt comes up.
@@ -17,20 +17,21 @@ The `odaiba` branch runs the installation on a single machine with an RTX 4090, 
 * `prompts-odaiba-santa.txt` (Christmas) and `prompts-odaiba-sheep.txt` (New Year 2027, the Year of the Sheep) are the prompts for the two periods. `prompt_schedule` in `settings.json` picks one by date, on the machine's clock: Santa until December 25, the sheep from December 26. On a day that no entry covers, `prompts_file` (`prompts.txt`) is used.
 * `python prompt_sheet.py` renders prompt files on photos of the site and prints the results to a PDF for review. Its docstring has an example.
 
-The model takes 18 ms a frame at 480x480 on the 4090 (54 frames a second on its own). The piece is locked to 30 (`camera_fps`), which divides the 60 Hz screen evenly: the camera runs at 30 (the Brio does 30 at 4K), the model stylizes every frame, and the display keeps each frame on screen for two refreshes.
+Stylizing at 960 and downsampling (`"size": 960, "output_size": 480`) keeps more of the camera picture's layout than stylizing at 480, and comes out much sharper. It takes 53 ms a frame on the 4090 (19 frames a second on its own), so the piece is locked to 15 (`camera_fps`), which divides the 60 Hz screen evenly: the camera runs at 15, the model stylizes every frame, and the display keeps each frame on screen for four refreshes.
 
-`"steps": 2, "strength": 0.7` is one UNet pass per frame (the last `int(steps * strength)` timesteps of a `steps`-step schedule are run). More passes, from the same starting timestep, cost about 15 ms each at 480x480 (`benchmark.py`, model alone):
+`"steps": 2, "strength": 0.5` is one UNet pass per frame, from timestep 499 (the last `int(steps * strength)` timesteps of a `steps`-step schedule are run, so 0.7 is the same). Measured with `benchmark.py`, model alone:
 
-| settings | UNet passes | ms per frame | frames a second | locked rate that fits |
+| size | settings | UNet passes | ms per frame | locked rate that fits |
 |---|---|---|---|---|
-| `"steps": 2, "strength": 0.7` | 1 | 18.4 | 54 | 30 |
-| `"steps": 4, "strength": 0.5` | 2 | 33.7 | 30 | 20 (30 needs 33.3 ms) |
-| `"steps": 6, "strength": 0.5` | 3 | 48.9 | 20 | 15 (20 is too tight) |
+| 960, down to 480 | `"steps": 2, "strength": 0.5` | 1 | 52.5 | 15 |
+| 480 | `"steps": 2, "strength": 0.5` | 1 | 18.4 | 30 |
+| 480 | `"steps": 4, "strength": 0.5` | 2 | 33.7 | 20 |
+| 480 | `"steps": 6, "strength": 0.5` | 3 | 48.9 | 15 |
 
 The log prints all the rates every 10 seconds, and how many refreshes each frame was on screen for:
 
 ```
-capture 30.0 fps (live), model 30.0 fps at 19.1 ms, max 19.6 (running), display 30.1 fps (processed) on a 60 Hz screen, refreshes per frame {2: 301}
+capture 15.0 fps (live), model 15.0 fps at 53.0 ms, max 53.5 (running), display 15.0 fps (processed) on a 60 Hz screen, refreshes per frame {4: 150}
 ```
 
 It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, but more slowly (96 ms a frame at 1024x1024, too slow for 15).
