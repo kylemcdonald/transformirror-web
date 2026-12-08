@@ -1,16 +1,17 @@
 """Transformirror on one machine: webcam -> SDXL Turbo img2img -> fullscreen.
 
 The camera (a Logitech Brio 4K) is captured with ffmpeg, which takes the centered
-square of the picture and scales it to size x size (1024). Each frame is stylized
-at that size with the current prompt (see stylizer.py) and drawn in the center of
-the top-left of the IMAGENICS screen, pixel for pixel, on a black background. Nothing is stretched. Set
-"display" to "fit" to scale the square up to the height of the screen instead.
+square of the picture and scales it to size x size (512). Each frame is stylized
+at that size with the current prompt (see stylizer.py) and drawn pixel for pixel
+32 px in from the edges of a 576x576 square at the top left of the IMAGENICS
+screen, on a black background. The overlay (made by make_overlay.py) covers the
+square: a white frame in the 32 px border, with the credits along the bottom.
 
-The whole piece runs at camera_fps (15). The model can do 18 frames a second on an
-RTX 4090, so at 15 it stylizes every camera frame, and the display keeps every frame
-on screen for the same number of refreshes. That is smoother than running flat out
-and dropping whichever frames the model was too late for. Until the model is ready
-(about 15 s after start) the camera is shown as it is.
+The whole piece runs at camera_fps (30). The model takes 20 ms a frame at 512 on an
+RTX 4090, so at 30 it stylizes every camera frame, and the display keeps every frame
+on screen for two refreshes of the 60 Hz screen. That is smoother than running flat
+out and dropping whichever frames the model was too late for. Until the model is
+ready (about 15 s after start) the camera is shown as it is.
 
 Prompts come from prompts.txt, one per line, shown in order for prompt_cycle_time
 seconds each. If audio/NN.wav exists it is played when prompt NN (counting from 00)
@@ -70,12 +71,12 @@ DEFAULT_SETTINGS = {
     "capture_height": 2160,
     # The frame rate of the camera, and so of the model and the display. It has to
     # be one the camera offers at this size, and one the model can keep up with.
-    "camera_fps": 15,
+    "camera_fps": 30,
     # Set with v4l2-ctl each time the camera is opened. A Brio lowers its frame
     # rate in dim light unless exposure_dynamic_framerate is off.
     "camera_controls": {"exposure_dynamic_framerate": 0},
     "mirror": True,
-    "size": 1024,
+    "size": 512,
     "prompts_file": "prompts.txt",
     "prompt_cycle_time": 30,
     # Used only if the prompts file is missing or empty.
@@ -84,14 +85,18 @@ DEFAULT_SETTINGS = {
     "steps": 2,
     "seed": 0,
     "compile_model": True,
-    "display": "fixed",  # "native", "fit", or the fixed display_size below.
+    # The square that is drawn: "native" is size plus the border on each side, pixel
+    # for pixel. "fit" is the height of the screen. "fixed" is display_size.
+    "display": "fixed",
     "display_size": 576,
+    # The image is drawn this far in from each edge of the square, inside the overlay's frame.
+    "border": 32,
     # A screen index or an xrandr output/vendor/display name. The EDID vendor IMG
     # is exposed as IMAGENICS Co., Ltd., so this remains stable if the HDMI port changes.
     "screen": "IMAGENICS Co., Ltd.",
     "display_position": "top-left",  # "top-left" or "center"
     "background": [0, 0, 0],
-    "overlay": None,  # a PNG drawn over the image and scaled to it, such as overlay-tokyo-bay.png
+    "overlay": None,  # a PNG drawn over the whole square, such as overlay-tokyo-bay.png (make_overlay.py)
     "audio": True,
     "show_status": False,
     "prompt_server_port": 5000,  # None to disable
@@ -707,12 +712,13 @@ class Display:
         return fps, counts
 
     def image_rect(self, cfg):
-        """Where the square goes: (x, y, side), never stretched."""
+        """Where the square goes: (x, y, side), never stretched. The overlay covers
+        it, and the image goes inside it, border pixels in from each edge."""
         width, height = self.window.width, self.window.height
         if cfg["display"] == "fit":
             side = min(width, height)
         elif cfg["display"] == "native":
-            side = self.size
+            side = self.size + 2 * int(cfg["border"])
         elif cfg["display"] == "fixed":
             side = int(cfg["display_size"])
         else:
@@ -735,7 +741,8 @@ class Display:
         self.shown_draws += 1
         x, y, side = self.image_rect(cfg)
         if self.showing is not None:
-            self.texture.blit(x, y, width=side, height=side)
+            border = int(cfg["border"])
+            self.texture.blit(x + border, y + border, width=side - 2 * border, height=side - 2 * border)
         if self.overlay is not None:
             # Texture.blit does not blend, so without this the overlay's transparent
             # middle would cover the image.

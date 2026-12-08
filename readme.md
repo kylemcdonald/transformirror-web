@@ -8,22 +8,22 @@ The `odaiba` branch runs the installation on a single machine with an RTX 4090, 
 ./run-local.sh
 ```
 
-`local_direct.py` captures the Brio at 3840x2160, takes the centered 2160x2160 square, scales it to 1024x1024, runs SDXL Turbo image-to-image at 1024x1024 and draws the result from the top-left of the IMAGENICS display, pixel for pixel, on black. Nothing is stretched. Its docstring lists the keys and what else it does.
+`local_direct.py` captures the Brio at 3840x2160, takes the centered 2160x2160 square, scales it to 512x512, runs SDXL Turbo image-to-image at 512x512 and draws the result pixel for pixel inside a 576x576 square at the top left of the IMAGENICS display, on black. Nothing is stretched. `overlay-tokyo-bay.png` covers the square: a 32 px white frame with the credits in Pixel Operator 16 px along the bottom, made by `python make_overlay.py`. Its docstring lists the keys and what else it does.
 
-* `settings.json` holds the settings. `local_direct.py` lists all of them with their defaults. `"screen": "IMAGENICS Co., Ltd."` selects the display by EDID, `"display_position": "top-left"` anchors the square at its top-left, and `"display": "fixed"` with `"display_size": 576` draws it at 576x576. `"show_status": true` (or the S key) shows the frame rates on screen.
+* `settings.json` holds the settings. `local_direct.py` lists all of them with their defaults. `"screen": "IMAGENICS Co., Ltd."` selects the display by EDID, `"display_position": "top-left"` anchors the square at its top-left, and `"display": "fixed"` with `"display_size": 576` draws it at 576x576, and `"border": 32` puts the image that far in from each edge. `"show_status": true` (or the S key) shows the frame rates on screen.
 * `prompts.txt` holds one prompt per line. Each is shown for `prompt_cycle_time` seconds. If `audio/00.wav`, `audio/01.wav` and so on exist, each is played when its prompt comes up.
 * `kill -USR1 <pid>` saves the current camera frame and its result to `stills/`.
 * `python benchmark.py` times the model alone. Stop the mirror first.
 * `prompts-odaiba-santa.txt` (Christmas) and `prompts-odaiba-sheep.txt` (New Year 2027, the Year of the Sheep) are the prompts for the two periods. Copy one to `prompts.txt` to use it.
 * `python prompt_sheet.py` renders prompt files on photos of the site and prints the results to a PDF for review. Its docstring has an example.
 
-The model takes 54 ms a frame on the 4090, so it tops out at 18 frames a second. The piece is locked to 15 instead (`camera_fps`), which is smoother: the camera runs at 15, the model stylizes every frame, and the display keeps each frame on screen for the same number of refreshes. The log prints all the rates every 10 seconds, and how many refreshes each frame was on screen for:
+The model takes 20 ms a frame at 512x512 on the 4090 (52 frames a second on its own). The piece is locked to 30 (`camera_fps`), which divides the 60 Hz screen evenly: the camera runs at 30 (the Brio does 30 at 4K), the model stylizes every frame, and the display keeps each frame on screen for two refreshes. The log prints all the rates every 10 seconds, and how many refreshes each frame was on screen for:
 
 ```
-capture 15.0 fps (live), model 15.0 fps at 54.7 ms, max 54.9 (running), display 15.0 fps (processed) on a 30 Hz screen, refreshes per frame {2: 150}
+capture 30.0 fps (live), model 30.0 fps at 20.1 ms, max 20.4 (running), display 30.0 fps (processed) on a 60 Hz screen, refreshes per frame {2: 300}
 ```
 
-It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, at 96 ms a frame, which is too slow for 15.
+It needs the Python environment described below (torch 2.1.0, xformers and stable-fast). Without stable-fast it still runs, at 96 ms a frame, which is too slow for 30.
 
 ### Starting and stopping
 
